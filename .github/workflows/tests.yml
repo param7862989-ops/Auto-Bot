@@ -19,7 +19,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # The package supports macOS only (Apple Silicon and Intel).
+        os: [macos-latest]
         python-version: ["3.13"]
 
     steps:

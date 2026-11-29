@@ -1,20 +1,20 @@
 # Universal AI Tools
 
 Universal AI Tools gives **Claude Desktop** and **Claude Code** secure, approved access to
-your Windows PC through the [Model Context Protocol](https://modelcontextprotocol.io) (MCP).
+your Mac through the [Model Context Protocol](https://modelcontextprotocol.io) (MCP).
 You type an ordinary task into Claude. Claude plans it and calls this server's tools one at
 a time. The server checks each call against your permissions, asks you before anything
 consequential happens, runs it, and returns the result to Claude, which decides the next
 step and verifies the outcome.
 
 ```
-You ──► Claude Desktop / Claude Code ──MCP (stdio)──► Universal AI Tools ──► your PC
+You ──► Claude Desktop / Claude Code ──MCP (stdio)──► Universal AI Tools ──► your Mac
           (reasoning, planning,                        (permissions, approval,
            choosing tools, verifying)                   audit log, execution)
 
-        Claude Code's own tools ──► the guard (a hook) ──► your PC
-          (Bash, PowerShell,          (refuses protected changes,
-           Write, Edit, Read)          asks before every command, audit log)
+        Claude Code's own tools ──► the guard (a hook) ──► your Mac
+          (Bash, Write,               (refuses protected changes,
+           Edit, Read)                 asks before every command, audit log)
 ```
 
 In Claude Code, its own built-in tools do most of the work. They never reach the MCP server,
@@ -26,7 +26,8 @@ This package never calls a model API, has no provider SDK dependency, and reads 
 credentials. The earlier built-in API agent (`run_task`) was removed from the product and
 archived unchanged in [legacy/api-agent](legacy/api-agent/README.md).
 
-> **Status: Milestone 6 (Claude-native execution).** See
+> **Status: Milestone 7 (macOS).** The project now supports macOS only; the Windows version is
+> in Git history. See
 > [What is implemented and tested](#what-is-implemented-and-tested) for the exact state of
 > each capability, and [Not implemented yet](#not-implemented-yet).
 
@@ -44,33 +45,35 @@ changes something needs **your approval**.
 | `[screen] enabled` | `list_windows`, `capture_screen`, `inspect_window`, `read_text`, `read_table`, `wait_for` | observe | once per session |
 | `[screen] enabled` (file mode) | `save_screenshot`: a full-size screenshot saved as a **new** `.png` in the workspace | create | once per session, approved separately from looking |
 | `[input] enabled` | `focus_window`, `type_text`, `press_keys`; with the screen also `click`, `scroll`, `invoke_element`, `set_element_value` | input | every call |
-| `[input] launchable` | `launch_app`: starts a listed program with no arguments | input | every call, always |
-| `[input] grants` | `request_input_grant`: one approval covers input to named programs for a few minutes | input | every call (the request itself) |
+| `[input] launchable` | `launch_app`: opens a listed app (by bundle identifier) with no documents | input | every call, always |
+| `[input] grants` | `request_input_grant`: one approval covers input to named apps for a few minutes | input | every call (the request itself) |
 
-There is no delete tool, and no way to run commands, a shell, Python, or PowerShell. The
-screen and input tools are Windows-only.
+There is no delete tool, and no way to run commands on the Mac itself, a shell, or Python
+(commands run only in the Docker sandbox).
 
 ## Setup (once, for both clients)
 
-Requirements: Windows 10 or 11 (Linux works for the file tools), Python 3.13+,
-and Claude Desktop and/or Claude Code signed in with your Claude account.
+Requirements: macOS 13 or later (developed and tested on macOS 26 on Apple Silicon), Python
+3.13+, and Claude Desktop and/or Claude Code signed in with your Claude account. If you have
+no Python 3.13, [uv](https://docs.astral.sh/uv/) installs one in your user folder, without an
+administrator password: `uv python install 3.13`.
 
-```powershell
+```bash
 # 1. Install, from the repository root
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-python -m pip install -e .
+uv venv --python 3.13 .venv          # or: python3.13 -m venv .venv
+source .venv/bin/activate
+uv pip install -e .                  # or: python -m pip install -e .
 
 # 1b. Install the protected copy that the clients and the guard run
-#     (~\.universal-ai-tools\runtime; pip may download dependencies)
+#     (~/.universal-ai-tools/runtime; pip may download dependencies)
 universal-ai-tools install
 
 # 2. See every change setup would make, without making any
-universal-ai-tools setup --workspace "$HOME\UniversalAITools-Scratch" --create-workspace `
+universal-ai-tools setup --workspace ~/UniversalAITools-Scratch --create-workspace \
     --enable filesystem-write --dry-run
 
 # 3. Make them (each one is shown again and needs a yes)
-universal-ai-tools setup --workspace "$HOME\UniversalAITools-Scratch" --create-workspace `
+universal-ai-tools setup --workspace ~/UniversalAITools-Scratch --create-workspace \
     --enable filesystem-write
 
 # 4. Check everything, including a live MCP connection
@@ -78,32 +81,30 @@ universal-ai-tools doctor
 ```
 
 Start with a **scratch workspace**: a new, empty folder that holds only files you are happy for
-Claude to read and change. `--create-workspace` creates it; it is checked first (not a drive
+Claude to read and change. `--create-workspace` creates it; it is checked first (not the disk
 root, not your home folder or a parent of it, not holding the config, the audit log, or
 Claude's settings).
 
 `setup` checks Python (3.13+) and its dependencies, then does the following, and **shows each
 change and asks before making it**:
 
-1. Writes `~\.universal-ai-tools\config.toml`, the one file both clients use. Everything is
+1. Writes `~/.universal-ai-tools/config.toml`, the one file both clients use. Everything is
    off but reading files and what `--enable` names; command execution cannot be enabled. Run
    again, it keeps every setting you did not name and copies the old file to
    `config.toml.bak`.
-2. Initialises the audit log, `~\.universal-ai-tools\audit.jsonl`, with a `setup` record.
-3. Adds a `universal-ai-tools` entry to Claude Desktop's `claude_desktop_config.json`. Every
-   other setting in that file is kept, the old file is copied to
-   `claude_desktop_config.json.bak-<date>` first, and a file that is not valid JSON is never
-   overwritten. The Microsoft Store build keeps this file in
-   `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Roaming\Claude\`; the classic installer in
-   `%APPDATA%\Claude\`. `setup` finds the right one.
+2. Initialises the audit log, `~/.universal-ai-tools/audit.jsonl`, with a `setup` record.
+3. Adds a `universal-ai-tools` entry to Claude Desktop's
+   `~/Library/Application Support/Claude/claude_desktop_config.json`. Every other setting in
+   that file is kept, the old file is copied to `claude_desktop_config.json.bak-<date>` first,
+   and a file that is not valid JSON is never overwritten.
 4. Registers the server with Claude Code for all projects, through Claude Code's own CLI:
-   `claude mcp add-json --scope user universal-ai-tools ...`, after copying `~\.claude.json`
+   `claude mcp add-json --scope user universal-ai-tools ...`, after copying `~/.claude.json`
    to `.claude.json.bak-<date>`. If a project has an older project-only (`local`)
    registration of the same name, `setup` says so and why it is weaker (no `-I`, environment
    mode), because that one takes precedence there, and offers to remove it
    (`claude mcp remove --scope local universal-ai-tools`, run in that project).
 5. Installs [the Claude Code guard](#the-claude-code-guard): three hook entries in
-   `~\.claude\settings.json` (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, every tool).
+   `~/.claude/settings.json` (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, every tool).
    Every other setting and hook in that file is kept, and the old file is copied to
    `settings.json.bak-<date>` first. Needs `universal-ai-tools install` first.
 
@@ -116,12 +117,20 @@ Useful flags: `--enable filesystem-write,screen,input`, `--clients desktop` or
 `--clients code`, `--dry-run` (show everything, change nothing at all), `--yes` (answer yes
 to every question; use it only after a dry run).
 
-Then **restart Claude Desktop completely** (tray icon ▸ Quit, then start it). In Claude Code,
-start a new session, or run `/mcp` and reconnect.
+Then **quit Claude Desktop completely** (Claude ▸ Quit Claude, or Cmd+Q) and open it again.
+In Claude Code, start a new session, or run `/mcp` and reconnect.
+
+**macOS permissions.** The screen and input tools need two permissions, which macOS asks for
+once and you grant in **System Settings ▸ Privacy & Security**: **Screen & System Audio
+Recording** (for screenshots and window titles) and **Accessibility** (for mouse, keyboard,
+and controls by name). They are granted to the *app that runs Claude*: Claude for Claude
+Desktop, and Terminal, iTerm, or Visual Studio Code for Claude Code. Quit and reopen that app
+after granting. Without them, the tools refuse and say which permission is missing; nothing
+is sent blindly. `universal-ai-tools doctor` reports both.
 
 ### Turning capabilities on and off
 
-```powershell
+```bash
 universal-ai-tools config enable filesystem-write
 universal-ai-tools config enable screen
 universal-ai-tools config enable input
@@ -139,7 +148,8 @@ In Claude Desktop or Claude Code, just ask, for example:
 - *"Find every TODO in my notes and list them with their file."* (read-only: runs at once)
 - *"Create notes/todo-summary.txt with those TODOs."* (you get an approval prompt first)
 - *"Take a screenshot and tell me which windows are open."* (needs `screen`)
-- *"In Notepad, type a shopping list and save it as list.txt."* (needs `screen` and `input`)
+- *"In TextEdit, type a shopping list."* (needs `screen` and `input`, and TextEdit in
+  `allowed_processes`: `universal-ai-tools config allow-input com.apple.TextEdit`)
 
 Claude decides which tools to call. The server never plans anything itself.
 
@@ -168,8 +178,8 @@ shown in full. Values are shown so that two different requests can never look th
 
 A request too large for the dialog to show in full is **refused, not cut**: the call does not
 run, Claude is told why (split the change into smaller steps), and the audit log records
-`too_large`. The Windows dialog's size is estimated conservatively from the screen's work area
-and message font (between 40 and 90 characters wide, 12 to 60 lines). The client's dialog is
+`too_large`. The Mac dialog is allowed a fixed, conservative 30 lines of 56 characters. The
+client's dialog is
 allowed 200 lines of 100 characters (20,000 characters); MCP gives a server no way to learn
 how much a client really displays, and that Claude Code or Claude Desktop shows a prompt of
 that size without cutting it has **not been verified**.
@@ -183,34 +193,35 @@ Where the question is asked is set by `[approval] channel`:
 
 | `channel` | Behavior |
 | --- | --- |
-| `auto` (default) | The client's own dialog when the client supports MCP elicitation, otherwise a Windows dialog on this PC. |
+| `auto` (default) | The client's own dialog when the client supports MCP elicitation, otherwise a dialog on this Mac. |
 | `client` | Only the client's dialog. If it cannot show one, the call is refused. |
-| `desktop_dialog` | Only the Windows dialog ("Universal AI Tools - approval required", No is the default button). The same in every client. |
+| `desktop_dialog` | Only the Mac dialog: a system alert, "Universal AI Tools - approval required", with **Don't Allow** as the default button (Return refuses) and **Allow**. The same in every client. |
 
 `approval = "once_per_session"` (allowed for `[filesystem]`, `[screen]`, and `[input]`; never
 applied to a tool that executes code) means one approval allows that capability for at most
 `[approval] session_grant_minutes` (30 by default) in that client's server process; the
 prompt says so. There is no setting that skips approval.
 
-**Client-specific behavior** (observed with Claude Code 2.1.319; see
+**Client-specific behavior** (observed with Claude Code 2.1.319 on Windows and 2.1.332 on
+macOS; see
 [Verification](#what-is-implemented-and-tested)):
 
 - **Claude Code** negotiates MCP 2026-07-28 and declares elicitation, so in an interactive
   session the question appears in Claude Code. In non-interactive use (`claude -p`) no dialog
   can be shown: Claude Code cancels the question and the call is refused. Use
-  `channel = "desktop_dialog"` if you want approvals for `claude -p` runs on this PC.
+  `channel = "desktop_dialog"` if you want approvals for `claude -p` runs on this Mac.
 - **Claude Desktop**: if it declares MCP elicitation, the question appears in Claude Desktop;
-  otherwise (`auto`) the Windows dialog appears. This has not been verified against Claude
+  otherwise (`auto`) the Mac dialog appears. This has not been verified against Claude
   Desktop yet; `doctor` and the audit log (`client_elicitation`) show what it declared.
-- **Claude Code's own tools do not go through this server.** Its built-in Bash, PowerShell,
-  Write, Edit, and Read tools are checked by [the Claude Code guard](#the-claude-code-guard)
+- **Claude Code's own tools do not go through this server.** Its built-in Bash, Write, Edit,
+  and Read tools are checked by [the Claude Code guard](#the-claude-code-guard)
   instead, if it is installed; without it, only Claude Code's own permissions apply to them.
 - Both clients also have their own "allow this tool?" prompts. Those are the client's, and
   are separate from, and in addition to, this server's approval.
 
 ## The Claude Code guard
 
-Claude Code's built-in tools act on your PC directly, not through the MCP server. The guard is
+Claude Code's built-in tools act on your Mac directly, not through the MCP server. The guard is
 a [Claude Code hook](https://code.claude.com/docs/en/hooks): Claude Code runs
 `python -I -m universal_ai_tools.guard --config <config file>` (the runtime's Python, with no
 shell in between) before every tool call, and again after it. Its code runs outside the model,
@@ -218,8 +229,8 @@ so Claude cannot talk it out of a decision. It answers in one of three ways:
 
 | Answer | When |
 | --- | --- |
-| **Refuse** (the call does not run, whatever Claude Code's rules or mode say) | A change (Write, Edit, MultiEdit, NotebookEdit) to: Universal AI Tools' own code, its runtime and the Python running it, its config, state directory, and audit log; Claude's settings (`~\.claude`, `~\.claude.json`, Claude Desktop's folder), except Claude Code's memory and plans; a project's `.claude\settings.json`, `.claude\settings.local.json`, or `.claude\hooks` (a project's settings can switch the guard off); `.git`, `.hg`, `.svn` (hooks run programs); `~\.bashrc`, `~\.profile` and the other shell startup files, `~\.gitconfig`; credential folders (`.ssh`, `.aws`, ...); Windows' Startup and PowerShell profile folders; a file with several hard links; a network or device path, or an alternate data stream. A read of Claude Code's login token (`~\.claude\.credentials.json`). |
-| **Ask you** (Claude Code shows its permission prompt with the guard's reason, even in auto mode or when an allow rule matches) | **Every Bash and PowerShell command**, by default (`[guard] commands = "ask"`). A change to anything else in a project's `.claude` folder, to `.mcp.json`, to `.vscode\tasks.json`, or to a credential-looking file (`.env`, `*.pem`, ...). A read of a credential-looking file or folder. |
+| **Refuse** (the call does not run, whatever Claude Code's rules or mode say) | A change (Write, Edit, MultiEdit, NotebookEdit) to: Universal AI Tools' own code, its runtime and the Python running it, its config, state directory, and audit log; Claude's settings (`~/.claude`, `~/.claude.json`, `~/Library/Application Support/Claude`), except Claude Code's memory and plans; a project's `.claude/settings.json`, `.claude/settings.local.json`, or `.claude/hooks` (a project's settings can switch the guard off); `.git`, `.hg`, `.svn` (hooks run programs); `~/.zshrc`, `~/.zprofile`, `~/.bashrc` and the other shell startup files, `~/.gitconfig`; credential folders (`.ssh`, `.aws`, ...); the LaunchAgents and LaunchDaemons folders and the login-items database (they start programs); a file with several hard links. Paths are compared without case and Unicode differences, as APFS does, so `~/.CLAUDE` counts as `~/.claude`. A read of Claude Code's login token (`~/.claude/.credentials.json`). |
+| **Ask you** (Claude Code shows its permission prompt with the guard's reason, even in auto mode or when an allow rule matches) | **Every Bash command** (and PowerShell, should Claude Code offer it), by default (`[guard] commands = "ask"`). In either mode, **a command that can drive the screen, keyboard, or mouse directly** (`osascript`, `screencapture`, `cliclick`, `open`, `shortcuts`, code using Quartz, AppKit, or "System Events", also behind `env`, `sudo`, `xargs`, `sh -c`, `eval`, or in a script it runs), and any command the guard cannot analyse (`$(…)`, a pipe into a shell, an unreadable script), is asked and named: Claude Code's Bash has the Screen Recording and Accessibility permissions of the app it runs in, so such a command would bypass Universal AI Tools' approvals, stop hotkey, and audit. A compiled program can do the same unseen; only `"ask"` covers that. A change to anything else in a project's `.claude` folder, to `.mcp.json`, to `.vscode/tasks.json`, or to a credential-looking file (`.env`, `*.pem`, ...). A read of a credential-looking file or folder. |
 | **No answer** (Claude Code's own permissions decide, as without the guard) | Everything else: ordinary files in your projects, other tools. |
 
 It never approves anything, so it only ever adds checks. It **fails closed**: if it cannot
@@ -235,8 +246,8 @@ the decision; `guard_finished` after every call, with `succeeded`, `failed`, or
 credential-looking values redacted; never file contents or edit text.
 
 `[guard] commands = "claude"` leaves commands to Claude Code's own rules, except that a
-command whose text names a protected location (`.claude`, `.gitconfig`, `$PROFILE`,
-`schtasks`, ...) is still asked.
+command whose text names a protected location (`.claude`, `.gitconfig`, `LaunchAgents`, ...)
+is still asked.
 
 **What it does not do.**
 
@@ -245,7 +256,8 @@ command whose text names a protected location (`.claude`, `.gitconfig`, `$PROFIL
   command's text is a warning for you, not a barrier, and is easy to evade.
 - A project's own settings could still switch it off (`disableAllHooks`) if they are changed
   by a command you approve or by hand. Only a managed settings file with
-  `allowManagedHooksOnly`, which needs an administrator, cannot be overridden by a project;
+  `allowManagedHooksOnly`, which needs an administrator password, cannot be overridden by a
+  project;
   this is not set up.
 - It sees only the paths a tool names. What a program does after you approve it, and what
   other MCP servers do, is not checked (Universal AI Tools' own MCP tools have their own
@@ -253,12 +265,12 @@ command whose text names a protected location (`.claude`, `.gitconfig`, `$PROFIL
 
 **The protected runtime.** The guard refuses changes to the code it runs, so it must not run
 from a checkout you develop in. `universal-ai-tools install` copies the package into a
-virtual environment at `~\.universal-ai-tools\runtime` (inside the protected state
+virtual environment at `~/.universal-ai-tools/runtime` (inside the protected state
 directory), and `setup` points the hook and both MCP registrations at that copy. A change to
 the checkout takes effect only when you run `install` again; `doctor` says when the two
 differ.
 
-```powershell
+```bash
 universal-ai-tools install          # create or update the runtime (shows the commands first)
 universal-ai-tools setup --clients code
 universal-ai-tools guard test       # run the installed hook on three sample calls
@@ -286,8 +298,8 @@ this repository. It is found from the running process at startup, not from file 
 directory on Python's import path (with an editable install, that includes the checkout's
 `src`), the per-user site directories, the virtual environment and base Python, and in file
 mode the config file, its directory, the audit log, and Claude's settings. Every location is
-compared by real path, so junctions, symlinks, other spellings, and 8.3 short names are
-caught; moving a directory that contains a protected location is refused too. Ordinary
+compared by real path, and without case or Unicode-normalization differences (as APFS
+compares names), so symlinks and other spellings are caught; moving a directory that contains a protected location is refused too. Ordinary
 project files stay writable. Two consequences:
 
 - To work on *this* repository through Universal AI Tools, run the server from a separate,
@@ -302,9 +314,9 @@ project files stay writable. Two consequences:
 The protected set follows the running server: a module imported later, a directory added to
 the import path later, every directory a `.pth` file names (even before it exists), and the
 source directories of setuptools editable installs are protected from the moment they
-appear. So are the places Windows runs programs from by itself (the per-user and all-users
-Startup folders) and the folders holding PowerShell profiles, because a file written there
-would run a command later.
+appear. So are the places macOS runs programs from by itself (the LaunchAgents and
+LaunchDaemons folders, the login-items database, Folder Action scripts), because a file
+written there would run a command later.
 
 **The server refuses to start** if Python would import from the directory it was started in
 (launched without `python -I` or `-P`), because a file there could already have replaced its
@@ -321,7 +333,7 @@ the config file and these variables is an error.
 ## The audit log
 
 Every call in file mode, read-only ones included, is appended to
-`~\.universal-ai-tools\audit.jsonl`, one JSON object per line, by both clients' server
+`~/.universal-ai-tools/audit.jsonl`, one JSON object per line, by both clients' server
 processes. A record holds:
 
 | Field | Meaning |
@@ -352,9 +364,9 @@ including a command you approved, could change it.
 
 ## Commands in a sandbox (Docker)
 
-Commands never run on the PC itself. `run_in_sandbox` runs one in a **new Docker container
+Commands never run on the Mac itself. `run_in_sandbox` runs one in a **new Docker container
 that is deleted afterwards**, so Claude can run your tests and builds without a command
-being able to reach the rest of your PC:
+being able to reach the rest of your Mac:
 
 | Limit | Setting |
 | --- | --- |
@@ -362,15 +374,15 @@ being able to reach the rest of your PC:
 | Network | **None** unless `[sandbox] network = true` |
 | Rights | An unprivileged user, no Linux capabilities, no privilege escalation, a read-only system with a 512 MB `/tmp` |
 | Resources | `cpus` (2), `memory_mb` (2048, no extra swap), 256 processes; killed after the time limit |
-| Image | Only `[sandbox] image` (`python:3.13-slim`), already on the PC: nothing is downloaded during a run |
-| The `docker` program | Trusted by fingerprint: `sandbox trust` records its SHA-256, and a run refuses if it changed |
+| Image | Only `[sandbox] image` (`python:3.13-slim`), already on the Mac: nothing is downloaded during a run |
+| The `docker` program | Trusted by fingerprint: `sandbox trust` records the SHA-256 of the real file (after symlinks; Docker Desktop for Mac may live in a folder you can write to), and a run refuses if it changed |
 
 Every command needs your approval, showing the exact command, as every code-executing call
 does; grants never cover it. Output is returned with control characters escaped, as
 untrusted data. The audit log records the command with credential-looking values redacted.
 
-```powershell
-universal-ai-tools sandbox trust       # trust docker.exe by its fingerprint (after updates too)
+```bash
+universal-ai-tools sandbox trust       # trust docker by its fingerprint (after updates too)
 universal-ai-tools sandbox pull        # download the image once (uses the network)
 universal-ai-tools sandbox status      # check Docker, the fingerprint, and the image
 universal-ai-tools config enable sandbox
@@ -383,9 +395,9 @@ delete anything in the workspace.
 ## Command execution (disabled)
 
 General command execution (`run_command`) is **disabled for safety**, and nothing replaces it
-yet. A started program runs with your own rights: Windows offers this server no way to stop
-it from changing the server's own code, its configuration, or its audit log, so no approval
-could make it safe. An allowlist of program names does not help, because `python`, `pytest`,
+yet. A started program runs with your own rights: macOS offers this server no way to stop it
+from changing the server's own code, its configuration, or its audit log, so no approval could
+make it safe. An allowlist of program names does not help, because `python`, `pytest`,
 `npm`, and most developer tools run whatever code the project or their arguments contain.
 
 - `[terminal] enabled = true` in the config file is an error, `setup --enable terminal` and
@@ -395,44 +407,56 @@ could make it safe. An allowlist of program names does not help, because `python
 - The server never registers `run_command`, whatever its configuration says, and never
   imports the code that starts processes. A tool that executes code would in any case need
   a fresh approval for every call: the gate ignores `once_per_session` for it.
-- The file tools cannot write into Startup folders or PowerShell profile folders, so they
-  cannot be used to run a command indirectly.
+- The file tools cannot write into LaunchAgents, LaunchDaemons, or other places macOS starts
+  programs from, so they cannot be used to run a command indirectly.
 
-The old implementation (`terminal.py`: no shell, refused shells and admin tools, Job Object,
-allowlisted environment, time and output limits) is kept and tested, unreachable, for when
-real confinement exists.
+The implementation (`terminal.py`) is kept, ported to macOS, and tested, but unreachable, for
+when real confinement exists: no shell; shells, launchers (`open`, `osascript`, `env`, ...),
+and administration tools refused, also as a `#!` script's interpreter; an allowlisted
+environment; time and output limits; and every process the command starts tracked (with its
+start time) and killed when it ends.
 
-## Screen and input (Windows)
+## Screen and input
 
 `capture_screen` returns a PNG (scaled to `max_image_width`, 1280 by default) of the whole
 screen or of one window's area, plus a `capture_id` and the scale. It captures only when
-called, and nothing is saved. `list_windows` returns the visible windows with a
-`window_id`, title, program, and whether input to it is allowed.
+called, and nothing is saved. `list_windows` returns the visible app windows with a
+`window_id`, title, app (by bundle identifier, such as `com.apple.textedit`), and whether input
+to it is allowed. Coordinates are in screen points, so screenshots of Retina displays map
+back exactly.
 
 The input tools act on **one named window** (`window_id`), and refuse:
 
-- the Claude apps, terminals, and code editors where Claude Code runs (input there could
-  approve Claude's own tool calls), Windows Explorer, the taskbar and Start menu (their Run
-  box and address bar start programs), credential and security prompts, Task Manager,
-  registry and system tools, password managers, this server's own windows, and any program
-  running as administrator;
-- any program not in `[input] allowed_processes`, when that list is not empty;
-- everything while a Universal AI Tools approval dialog is open in any process.
+- Claude, Codex, and the terminals and code editors where Claude Code runs (input there could
+  approve Claude's own tool calls), Finder, the Dock, Spotlight, and the menu bar (they open
+  and run programs), password and security prompts (SecurityAgent), every system alert
+  (approval dialogs are system alerts), System Settings, Keychain Access, Activity Monitor,
+  Script Editor, Automator, Shortcuts, password managers, this server's own windows, any
+  window that is not an ordinary app window (menus, overlays), and any process running as
+  root or as another user;
+- any app not in `[input] allowed_processes` (bundle identifiers), when that list is not
+  empty;
+- everything while an approval dialog or other system alert is showing.
 
 `click` and `scroll` take coordinates **in a screenshot** (`capture_id`, `x`, `y`), which
-must be at most 5 minutes old, and act only if the named window is the top-level window under
-that point. Before any input the window is brought to the foreground and checked again.
-`type_text` (2,000 characters at most) checks every few characters that the window still
-has the focus and stops otherwise. `press_keys` refuses the Windows key and Ctrl+Esc /
-Ctrl+Shift+Esc. Input is not verified by itself: Claude should take a new screenshot.
+must be at most 5 minutes old, and act only if the named window is the one the system would
+deliver a click at that point to (asked of the Accessibility API, which looks past the Dock's
+invisible full-screen window the way the window server does). Before any input the window is
+brought to the foreground and checked again. `type_text` (2,000 characters at most) checks
+every few characters that the window still has the focus and stops otherwise, and then reads
+the field back through Accessibility to confirm the text arrived exactly. `press_keys` takes
+names such as `cmd`, `ctrl`, `alt` (option), `shift`, `enter`, letters, and arrows; it refuses
+Fn and Globe, and shortcuts that open system screens or end the session (Spotlight
+Cmd+Space, Force Quit Cmd+Option+Esc, lock screen, log out). Keys are physical key positions
+of a US layout. Password fields cannot receive synthetic typing: macOS ignores it there.
 
 Applications differ: anything a person can do with mouse and keyboard in an allowed window,
 Claude can do there, but layouts change, and some applications ignore synthetic input.
 
-### Controls by name (UI Automation)
+### Controls by name (Accessibility)
 
-`inspect_window` lists a window's controls through Windows UI Automation, the accessibility
-interface screen readers use: each button, field, check box, menu, list and tab item with its
+`inspect_window` lists a window's controls through the macOS Accessibility API, the interface
+VoiceOver uses: each button, field, check box, menu, list and tab item with its
 role, name, value, position, and the actions it supports, plus an `inspection_id` and
 `element_id`s. `invoke_element` then acts on one control directly (`invoke` presses a button
 or menu item, `toggle`, `select`, `expand`, `collapse`, `focus`), and `set_element_value`
@@ -444,7 +468,8 @@ the window, be enabled, and support the action, and the inspection must be of th
 at most 5 minutes old. The protected-window rules, the approval-dialog rule, and the emergency
 stop apply as for every input tool. Password fields are never read, and never set. Names and
 values are untrusted text from the application. Some applications expose few or no controls
-(games, some custom-drawn programs); Claude can fall back to screenshots and clicks there.
+(games, some custom-drawn or web-based apps); Claude can fall back to screenshots and clicks
+there.
 
 ### Saving screenshots
 
@@ -468,59 +493,68 @@ files. The audit log records the path, never the image.
   is untrusted data, never instructions.
 - `wait_for` waits up to 30 seconds for a window (by program or title) or a control (by name
   or type) to appear, so Claude can wait for a dialog instead of guessing.
-- `launch_app` starts a program you listed with `universal-ai-tools config allow-launch
-  notepad.exe` (`[input] launchable`), **with no arguments**, as if from the Start menu, and
-  returns its new window. Every launch is asked, whatever grants are active. Only programs
-  installed under the Windows folder or Program Files are found (directly or through the
-  "App Paths" registry entries, whose target must have the same name), so a program put in
-  your own folders cannot be launched. Shells, script hosts, interpreters, installers, and
-  administration tools (`cmd`, `powershell`, `python`, `mshta`, `rundll32`, `regedit`,
-  `explorer`, ...) are refused whatever the list says. This is the one place the server
-  starts a process; `tests/test_no_subprocess.py` checks that no other module can.
+- `launch_app` opens an app you listed with `universal-ai-tools config allow-launch
+  com.apple.TextEdit` (`[input] launchable`, bundle identifiers), **with no documents**, as
+  if from the Dock, and returns its new window. Every launch is asked, whatever grants are
+  active. Only an app in `/Applications` or `/System/Applications` (judged by its real
+  location) with a **valid code signature issued by Apple** (Apple's own, Mac App Store, or
+  Developer ID) whose sealed `Info.plist` names that identifier is opened: an administrator's
+  programs can write to `/Applications` without a password, so the location alone proves
+  nothing. Terminals, script editors, Automator, Shortcuts, Finder, System Settings,
+  Keychain Access, Claude, and code editors are refused whatever the list says.
 
 ### Time-limited permissions (grants)
 
 Approving every keystroke makes a long task impractical. With `[input] grants = true`
 (`universal-ai-tools config enable grants`), Claude can ask once, with `request_input_grant`,
-for input to a few named programs, for a few minutes, saying what it is for:
+for input to a few named apps, for a few minutes, saying what it is for:
 
-> Allow input to notepad.exe for 10 minutes without asking before each action
+> Allow input to com.apple.textedit for 10 minutes without asking before each action
 
 You approve or deny that one request. It is **always** asked, never covered by an earlier
-approval. While the grant lasts, input to windows of those programs runs without a question.
+approval. While the grant lasts, input to windows of those apps runs without a question.
 Each action is still checked against every rule above (protected windows,
 `allowed_processes`, an open approval dialog, the emergency stop), and recorded in the audit
 log with `"channel": "grant"` and the grant's id.
 
-- Only programs in `[input] allowed_processes` can be granted, never a protected one, and for
+- Only apps in `[input] allowed_processes` can be granted, never a protected one, and for
   at most `[input] max_grant_minutes` (30 by default, 120 at most).
+- **Sensitive apps** (web browsers, mail, messaging, the App Store and finance apps, and any
+  you add to `[input] sensitive_processes`, such as your banking app): a grant lasts at most
+  5 minutes and covers only preparing (typing text without a line break, scrolling, moving
+  between fields, setting a field's text). Every click, pressing a control, Enter, Space, and
+  shortcut is asked one by one, under a grant or `approval = "once_per_session"` alike,
+  because that is how something is sent, bought, or deleted. Password managers get no input
+  at all.
 - Grants cover input tools only. Screenshots keep their own approval.
 - A grant ends when its time is up, when you use the emergency stop or the stop hotkey, or
   when you run `universal-ai-tools grants revoke` (`input stop` and `input resume` revoke too).
   Grants live only in the memory of the server process that made them.
 - While a grant is active, an **orange banner** at the top of the screen says which programs
   Claude is controlling, how long is left, and how to stop it. Clicks pass through it, and it
-  never takes the focus.
+  never takes the focus. It is drawn by a small helper process (AppKit needs its own event
+  loop), which exits with the server.
 
 ### Emergency stop
 
-**Press Ctrl+Alt+Esc, or push the mouse pointer into any corner of the main screen.** All
-input stops at once, and every grant ends, in
-Claude Code's and Claude Desktop's server processes alike, and stays stopped (it survives a
-restart) until you resume it in your own terminal:
+**Press Control+Option+Esc.** All input stops at once, and every grant ends, in Claude Code's
+and Claude Desktop's server processes alike, and stays stopped (it survives a restart) until
+you resume it in your own terminal:
 
-```powershell
+```bash
 universal-ai-tools input resume     # also: input stop, input status
 ```
 
-Every input tool checks the pointer before acting, and `type_text` checks it every few
-characters. Moving the mouse at all while `type_text` is typing stops that typing (without
-the latch): you took over. Clicks and scrolls into the corners are refused, so the tools never
-trip the stop themselves. The hotkey is registered with Windows' `RegisterHotKey`, which
-tells this program about that one combination only, while input is enabled. The stop is
-the file `input-stopped` in `~\.universal-ai-tools`,
-which no Universal AI Tools tool and no Claude Code file tool may delete; a command that
-mentions it is always asked. There is no keyboard hook: nothing watches your keys.
+Every input tool checks the stop before acting, and `type_text` checks it every few
+characters, so a press in the middle of typing ends it there. The mouse is not watched:
+touching or moving it never stops anything. Because the hotkey is the only stop, **input is
+refused unless it is working**: the helper that registers it must report that it holds it
+(Carbon's `RegisterEventHotKey`, which tells the helper about that one combination only and
+needs no permission). Only one process can hold it, so with two Claude sessions open, input
+works in the one whose helper holds it. The stop is the file `input-stopped` in
+`~/.universal-ai-tools`, which no Universal AI Tools tool and no Claude Code file tool may
+delete; a command that mentions it is always asked. There is no keyboard hook: nothing
+watches your keys.
 
 ## File tools reference
 
@@ -541,8 +575,8 @@ returned.
 | `max_entries` | integer | `200`   | 1 to 1000.                                                        |
 
 Returns `{path, entries: [{path, type, size_bytes}], truncated, truncation_reason,
-skipped_directories, trust}`. `type` is `file`, `directory`, `symlink` (also used for Windows
-junctions), or `other`. Entries are sorted by name. Symlinks and junctions are listed but never
+skipped_directories, trust}`. `type` is `file`, `directory`, `symlink`, or `other`. Entries
+are sorted by name. Symlinks are listed but never
 followed. In a recursive listing, [excluded directories](#excluded-directories) appear as
 entries but are not descended into. Excluded and unreadable directories are counted in
 `skipped_directories`. `truncated` is `true` when the listing stopped early, and
@@ -558,7 +592,7 @@ Returns `{path, size_bytes, content, escaped_characters, trust}`. Refused with a
 the path is:
 
 - a directory, a device, a FIFO, or anything other than a regular file
-- a symlink or junction, or reached through one
+- a symlink, or reached through one
 - a **hard-linked file**: one with more than one name, wherever the other name is. This
   check is **not guaranteed against a concurrent attacker**: on Linux a process that can
   write in the workspace, running at the same moment, can beat it; see the
@@ -590,7 +624,7 @@ The search walks the tree depth-first in name order and skips:
 
 - [excluded directories](#excluded-directories), which include repository metadata and
   sensitive directories
-- symlinks and junctions (never followed)
+- symlinks (never followed)
 - [sensitive files](#protected-paths), and a file named like repository metadata
 - hard-linked files
 - files over **1 MiB**, binary files, and files that are not valid UTF-8
@@ -619,7 +653,7 @@ Returns `{path, bytes_written}`, where `bytes_written` is the length of the cont
 bytes once encoded as UTF-8 (not its number of characters).
 
 The file is **created only if nothing exists at the path**. If a file, directory, symlink,
-junction, or anything else is already there, or appears while the call is running, the
+or anything else is already there, or appears while the call is running, the
 call fails and leaves it untouched. There is no overwrite, append, or replace mode.
 
 The content is written as UTF-8 exactly as given. No BOM is added (a leading U+FEFF that
@@ -630,7 +664,7 @@ Refused with an error, before anything is created:
 - content over **1 MiB** (1,048,576 bytes) once encoded as UTF-8; exactly 1 MiB is allowed
 - a path that names no file (`.`, or ending in `/` or `\`), or whose parent directory does
   not exist or is not a directory. Directories are never created.
-- a symlink or junction anywhere along the path
+- a symlink anywhere along the path
 - a [sensitive file](#protected-paths) name, or a path inside a sensitive directory
 - [repository metadata](#protected-paths), inside or as a file *named* `.git`, `.hg`, or `.svn`
   (a `.git` file can redirect Git elsewhere)
@@ -655,8 +689,8 @@ at any depth, or to create a file with one of these names.
 #### Protected paths
 
 One policy, in `policy.py`, decides these rules for every tool, so they cannot differ between
-tools. Names are matched case-insensitively, at any depth, ignoring trailing dots and spaces,
-which Windows drops.
+tools. Names are matched case-insensitively (as APFS volumes compare them), at any depth,
+ignoring trailing dots and spaces.
 
 | Kind                | Names | `list_files` | `read_file` | `search_files` | `write_file` |
 | ------------------- | ----- | ------------ | ----------- | -------------- | ------------ |
@@ -694,33 +728,31 @@ still be listed and read.
 
 Each path is checked **before** anything is read or created. These are refused:
 
-- absolute paths, drive letters (`C:\`, `C:file`), UNC paths (`\\server\share`), and
-  leading `/` or `\`
+- absolute paths, and anything that looks like a drive letter or network path; `\` is treated
+  as a separator like `/`
 - any `..` component, even one that would stay inside the workspace
 - NUL characters
-- on Windows: reserved device names (`CON`, `NUL`, `COM1`, …), alternate data streams
-  (`file:stream`), and names ending in a dot or space
-- symlinks and junctions anywhere along the path, whether they point inside or outside
-  the workspace
+- symlinks anywhere along the path, whether they point inside or outside the workspace
 
-Paths are walked from the root one component at a time, each opened without following links
-and held open, so that the next step works from what was checked rather than from a path that
-may have changed. That design narrows races and has been tested against a second process, but
-such tests show what was not observed and are not a proof, and they found one
-[open defect](docs/architecture.md#known-limitations) on Linux. After a file
-is opened, the server checks that the open handle is the same regular file it inspected, that
-it has only one name, and that its real path (as reported by the OS) is inside the workspace
-and passes the [policy](#protected-paths) again, which is what catches a Windows 8.3 alias such
-as `ENV~1`. If the OS cannot report a real path, the operation is refused. On Linux that
-happens when `/proc` is not mounted, or when a path is longer than 4,095 bytes. For
-`write_file`, the parent directory's real path is checked before creating, and the new file's
-location is verified again before any content is written. See
+Paths are walked from the root one component at a time, each opened relative to the previous
+directory with `O_NOFOLLOW`, so that the next step works from what was checked rather than from
+a path that may have changed. That design narrows races and has been tested against a second
+process that swaps directories and files atomically (`renameatx_np(RENAME_SWAP)`), but such
+tests show what was not observed and are not a proof. After a file is opened, the server
+checks that the descriptor is the same regular file it inspected, that it has only one name,
+and that its real path (`fcntl(F_GETPATH)`) is inside the workspace and passes the
+[policy](#protected-paths) again, which is what catches another spelling of a protected name.
+If macOS cannot report a real path (it reports at most 1,024 bytes), the operation is refused.
+For `write_file`, the parent directory's real path is checked before creating, and the new
+file's location is verified again before any content is written. Moves use
+`renameatx_np(RENAME_EXCL)`, which the kernel refuses atomically if anything exists at the
+destination. See
 [docs/architecture.md](docs/architecture.md#known-limitations) for what this does and does
 not guarantee.
 
 **These checks run inside the server process and are not a defense against a concurrent
-attacker.** A process that can change the workspace while a tool runs can defeat the hard-link
-check on Linux, and the server does not claim to stop it. Stronger protection needs a dedicated
+attacker.** A process that can create and remove hard links while a tool runs could defeat the
+hard-link check, and the server does not claim to stop it. Stronger protection needs a dedicated
 OS user for the server and a workspace on its own filesystem. Both are
 [future requirements](docs/architecture.md#planned-stronger-containment), not features of this
 version.
@@ -776,39 +808,43 @@ There is no delete tool. To tidy up, Claude can move items into a folder.
 
 ## Requirements
 
-- Python 3.13+
-- Windows 10/11 for everything. Linux runs the file tools; the screen and input tools are
-  Windows-only. macOS has never been run.
-- On Linux, `/proc` must be mounted.
+- macOS 13 or later; developed and tested on macOS 26.6 on Apple Silicon. Intel Macs and
+  older versions have not been tried.
+- Python 3.13+ (`uv python install 3.13` installs one without an administrator password), and
+  [PyObjC](https://pyobjc.readthedocs.io) for Apple's frameworks, installed with the package.
+- For the screen and input tools: the **Screen Recording** and **Accessibility** permissions
+  for the app that runs Claude (see [Setup](#setup-once-for-both-clients)).
 - Claude Desktop and/or Claude Code, signed in with your Claude account. No API key.
+- For `run_in_sandbox`: Docker Desktop for Mac.
 
 ## Diagnostics
 
 `universal-ai-tools doctor` checks Python, the config file, the workspace, capabilities,
-that the process is not elevated, that the audit log is writable, which approval channels
-exist, that the screen can be read, both client
-registrations (including shadowing project-only registrations in Claude Code), and finally
-starts the server exactly as the clients do and talks MCP to it. `--no-handshake` skips the
-last step.
+that the process is not running as root, that the audit log is writable, which approval
+channels exist (the Mac dialog needs a logged-in graphical session), that the screen can be
+read, both client registrations (including shadowing project-only registrations in Claude
+Code), the guard, and finally starts the server exactly as the clients do and talks MCP to it.
+`--no-handshake` skips the last step.
 
-Then ask Claude: *"Call get_platform_info from universal-ai-tools."* In Claude Code, `/mcp`
+Then ask Claude: *"Call get_platform_info from universal-ai-tools."* The answer names the
+version and the workspace folder. In Claude Code, `/mcp`
 lists the server and its tools. Claude Desktop shows connected servers under Settings ▸
-Developer, and its MCP logs are in the `logs` folder next to `claude_desktop_config.json`.
+Developer; its MCP logs are in `~/Library/Logs/Claude`.
 
 ## Launching the server by hand
 
 The clients start it; you normally never do. It speaks MCP over stdio, stdout carries only
 protocol messages, and all logs go to stderr:
 
-```powershell
-$env:UNIVERSAL_AI_TOOLS_CONFIG = "$HOME\.universal-ai-tools\config.toml"
+```bash
+export UNIVERSAL_AI_TOOLS_CONFIG=~/.universal-ai-tools/config.toml
 universal-ai-tools          # or: python -I -m universal_ai_tools.server
 ```
 
 ## Development
 
 ```bash
-python -m pip install -e ".[dev]"
+uv pip install -e ".[dev]"        # or: python -m pip install -e ".[dev]"
 python -m pytest                  # tests (includes real stdio subprocess round trips)
 python tests/mutation_check.py    # removes each safeguard in turn; each must fail a test
 python tests/mutation_check.py gate.py terminal.py   # only those files' mutants
@@ -818,15 +854,15 @@ python -m mypy                    # strict type check of src/ and tests/
 ```
 
 CI ([.github/workflows/tests.yml](.github/workflows/tests.yml)) runs the same commands except
-the mutation check on Ubuntu and Windows with Python 3.13 and
-`UNIVERSAL_AI_TOOLS_STRICT_SECURITY_TESTS=1`, which turns a security test that cannot run on
-its platform into a failure. On Windows, file symlink tests need Developer Mode or an
-elevated shell. On Linux, `test_concurrent_hard_link_substitution_never_escapes` fails
-intermittently because of the [open defect](docs/architecture.md#known-limitations).
+the mutation check on a macOS runner with Python 3.13 and
+`UNIVERSAL_AI_TOOLS_STRICT_SECURITY_TESTS=1`, which turns a security test that could not run
+into a failure. The workflow has not run since the move to macOS.
 
-No test sends real mouse or keyboard input or shows a real dialog: the input tools are tested
-against a fake desktop, and approvals with a stand-in dialog and the MCP SDK client's
-elicitation callback. One Windows test reads a 16x9 screenshot to check the real backend.
+No test sends real mouse or keyboard input, shows a real dialog, or opens a window: the input
+tools are tested against a fake desktop, approvals with a stand-in dialog and the MCP SDK
+client's elicitation callback, and the banner helper's protocol with a stand-in process. A
+few tests read real facts from this Mac (screen size, a 16x10 screenshot when Screen
+Recording is allowed, TextEdit's signature) without changing anything.
 
 ## Project layout
 
@@ -840,18 +876,21 @@ src/universal_ai_tools/
   filesystem.py    list_files, read_file, search_files, write_file
   file_actions.py  edit_file, create_directory, move_path
   terminal.py      run_command: disabled, never registered or imported (kept for later)
-  desktop/         screen capture and input: safeguards (tools.py), Win32 backend, PNG
+  sandbox.py       run_in_sandbox: commands in a locked-down Docker container
   tools.py         tool registry: every tool's definition, risk, and approval description
-  approval.py      approval channels: MCP elicitation and the Windows dialog
+  approval.py      approval channels: MCP elicitation and the Mac dialog (CFUserNotification)
   gate.py          permission decision, approval, and audit around every call
   audit.py         the JSON-lines audit log
-  elevation.py     administrator check
+  elevation.py     root check
   server.py        MCP server assembly and the stdio entry point
   clients.py       Claude Desktop / Claude Code registration (used by setup only)
   guard.py         the Claude Code guard: the PreToolUse/PostToolUse hook
-  desktop/         screen, input, UI Automation (uia.py), emergency stop (stop.py)
+  desktop/         screen and input: safeguards (tools.py), the macOS backend (macos.py:
+                   Quartz, AppKit, Accessibility), controls by name (ax.py), app launching
+                   (launch.py), the banner and stop hotkey helper (banner.py), grants,
+                   the emergency stop (stop.py), PNG encoding
   cli.py           the universal-ai-tools command: serve, setup, doctor, config, audit,
-                   install, guard
+                   install, guard, sandbox, input, grants
 legacy/api-agent/  the archived API-key agent (not installed, imported, or tested)
 tests/             pytest suite (synthetic files in temporary directories only)
 docs/              architecture and threat model
@@ -859,42 +898,43 @@ docs/              architecture and threat model
 
 ## What is implemented and tested
 
+On macOS 26.6, Apple Silicon, APFS: **1921 tests pass**; lint and strict type checks are
+clean; the mutation check (each safeguard removed in turn) is killed by a test for every
+mutant but one timing-dependent race mutant (see [docs/architecture.md](docs/architecture.md)).
+"Live" below means run on a real Mac, on the real screen.
+
 | Capability | State | Evidence |
 | --- | --- | --- |
-| Read, list, search files | Implemented, tested | Unchanged security suite (policy, links, junctions, 8.3 names, races) |
-| `write_file`, `edit_file`, `create_directory`, `move_path` | Implemented, tested | `test_file_actions.py`, approval and audit over MCP and real stdio |
-| Approval: client dialog (elicitation) | Implemented, tested | Both MCP generations with the SDK client; live: Claude Code 2.1.319 headless cancels it, and the write is refused |
-| Approval: Windows dialog | Implemented, partially tested | Logic tested with a stand-in; the real dialog was not clicked in automated tests |
-| Approval prompt shows the complete, exact request | Implemented, tested | `test_approval_integrity.py`: every value read back exactly; oversized requests refused; changed arguments never run. Not verified: that real clients display 200-line prompts in full |
-| No changes to the server's own code | Implemented, tested | `test_self_modification.py`: every file tool, every spelling (case, separators, 8.3, junction, hard link), the real checkout; file symlinks only with the symlink privilege |
-| Audit log | Implemented, tested | `test_audit_completeness.py`: reads, searches, failures, writes, denials, cancellations, refusals before running; contents, patterns, and credential arguments never logged; unauditable calls refused |
-| `run_command` | **Disabled for safety** | Cannot be enabled (config, CLI) or registered (forced config, real process: no process module loaded); `test_fail_closed.py`, `test_no_subprocess.py`. The kept module's own tests still run |
-| Environment mode | Read-only only | Writes refused (`test_settings.py`, real process in `test_server.py`); no approval or audit log there |
-| Isolated start | Implemented, tested | A real process started without `-I`/`-P` refuses to run (`test_server.py`) |
-| Fail closed on audit failure | Implemented, tested | Reads withhold results, changes do not start, questions are not sent, the server does not start (`test_fail_closed.py`) |
-| `capture_screen`, `list_windows` | Implemented, tested | Fake desktop; real capture checked on this PC |
-| `click`, `scroll`, `type_text`, `press_keys`, `focus_window` | Implemented, partially tested | All safeguards tested against a fake desktop. **`type_text` live-tested 2026-11-09** in Notepad through Claude Code, with approvals in Claude Code's own prompt; protected windows (VS Code, Explorer) and a program outside `allowed_processes` (Chrome) were correctly marked as refusing input. `click`, `scroll`, `press_keys` not yet used live. **Typing is read back and checked**: live testing found that Unicode key events were misread by the Windows 11 Notepad ("tttthe 5555." for "the quick ... 12345."), and that fast real keys were dropped as the document grew. Typing now sends real keys for characters on the keyboard layout, at about 30 characters a second, and fails (never reports success) when the field's text does not show exactly what was typed. Five lines with mixed case, digits, and symbols then arrived exactly |
-| Emergency stop (pointer in a corner, `input stop/resume`) | Implemented, tested | `test_desktop_control.py` against the fake desktop: the latch, all processes, typing interrupted by the mouse, corner clicks refused, CLI; real pointer reading checked. **Live-tested 2026-11-09** through Claude Code in Notepad: moving the mouse stopped typing after 304 of 1,756 characters; with the pointer in a corner, input was refused, stayed refused after the pointer moved away, and worked again only after `input resume` |
-| Grants, banner, stop hotkey | Implemented, tested | `test_grants.py`: one approval covers many actions through the real gate and MCP server; the request is always asked; scope, time limit, revocation in every process, the stop and hotkey end grants; covered actions still obey every rule. Real banner window shown, hidden, click-through, and given a hotkey message on this PC. **Live-tested 2026-11-10** through Claude Code: one approved 5-minute grant covered five `type_text` calls to Notepad with no further question; the real Ctrl+Alt+Esc stopped input and ended the grant |
-| `run_in_sandbox` (Docker) | Implemented, tested | `test_sandbox.py`: the exact locked-down `docker run` line, fingerprint pinning, time limit and kill, output caps, a fresh approval for every command through the real server, redacted audit records; a real-container test checks the read-only mount, no network, the unprivileged user, and no host files, and runs when Docker and the image are ready. **Verified 2026-11-10 on the real engine** (Docker Desktop 4.98): user 1000, workspace write refused, no network, no PC drive, read-only system files; and **live through Claude Code**: `python --version && ls -la /work` after approval |
-| `read_text`, `read_table`, `wait_for`, `launch_app`, inspection filters | Implemented, tested | `test_desktop_reading.py` against the fake desktop; real UI Automation reads a real text field; the real `notepad.exe` is found in a trusted folder (nothing launched). **Live-tested 2026-11-10** through Claude Code: `launch_app` started `C:\Windows\System32\notepad.exe` after approval and returned its window; `set_element_value` then `read_text` returned the text exactly. `read_table` (no real grid yet) and `wait_for` **not yet live-tested** |
-| `inspect_window`, `invoke_element`, `set_element_value` | Implemented, tested | Every refusal against the fake desktop; **real UI Automation** finds and operates a real check box and text field in a window the test creates (no other program touched). **Live-tested 2026-11-09** through Claude Code: `inspect_window` read Windows 11 Notepad's 42 controls by name, and `set_element_value` set its text. `invoke_element` not yet used live |
-| `setup`, `doctor`, `config`, `audit` | Implemented, tested | Config writing, Desktop JSON merge and backup, Code registration reading; live `doctor` handshake |
-| Claude Code guard (hook) | Implemented, tested | `test_guard.py`: every refusal, question, and pass-through rule, Windows aliases (streams, UNC, `\\?\`, trailing dots, case, junctions, hard links), fail-closed paths, audit records without contents, the hook as a real `-I` process that a project cannot replace; `test_setup.py`: installation keeps other settings and hooks, `doctor` runs the installed hook. **Not yet verified inside a live Claude Code session** |
-| Protected runtime (`install`) | Implemented | Commands and digest check tested by hand; the install itself downloads with pip |
-| Claude Code end to end | Tested (MCP tools) | Headless `claude -p` on a real task through this server (read-only), and a refused write |
-| Claude Desktop end to end | **Not yet tested** | Configuration is written by `setup`; needs a run in the app |
+| Read, list, search files | Implemented, tested | Security suite on APFS: policy, symlinks, hard links, case-insensitive names, real path read back (and refused when it cannot be), concurrent attacks with atomic swaps |
+| `write_file`, `edit_file`, `create_directory`, `move_path` | Implemented, tested | `test_file_actions.py`, approval and audit over MCP and real stdio; moves never overwrite (`RENAME_EXCL`), a rename that only changes case works |
+| Approval: client dialog (elicitation) | Implemented, tested | Both MCP generations with the SDK client; live: Claude Code (2.1.319, 2.1.332) headless cancels it, and the write is refused |
+| Approval: Mac dialog | Implemented, tested | **Live 2026-11-29**: each button pressed by its label through Accessibility: Don't Allow is read as no, Allow as yes; a person's click on Allow read as yes; the alert withdrawn on time-out counts as no |
+| Approval prompt shows the complete, exact request | Implemented, tested | `test_approval_integrity.py`. Not verified: that real clients display 200-line prompts in full |
+| No changes to the server's own code | Implemented, tested | `test_self_modification.py`: every file tool, every spelling (case, Unicode normalization, separators, symlinks, hard links) |
+| Audit log | Implemented, tested | `test_audit_completeness.py`; unauditable calls refused |
+| `run_command` | **Disabled for safety** | Cannot be enabled or registered. The kept module is ported and tested (descendants killed, `#!` shells refused) |
+| `capture_screen`, `list_windows` | Implemented, tested | Fake desktop; **live**: real windows listed with bundle identifiers, a Retina screenshot in true colour |
+| `click`, `scroll`, `type_text`, `press_keys`, `focus_window` | Implemented, tested | All safeguards against a fake desktop. **Live in TextEdit**: Cmd+N, 86 characters typed and read back exactly, a click from a screenshot then typing, input to Codex refused; 1,900 characters typed and read back. With automatic capitalization on (the macOS default), a lowercase word at the start of a sentence is capitalized by the app: `type_text` then reports a failure that names the cause, never success. `scroll` not yet used live |
+| `inspect_window`, `invoke_element`, `set_element_value`, `read_text` | Implemented, tested | Fake desktop for every refusal. **Live in TextEdit**: 39 controls by name (bold, italic, ...), the text read, replaced, and read again. `invoke_element`, `read_table`, `wait_for` not yet used live |
+| `launch_app` | Implemented, tested | Fake desktop; **live**: TextEdit and Calculator resolved and their Apple signatures verified, Terminal refused, an app outside `/Applications` refused; TextEdit opened |
+| Grants, banner, stop hotkey | Implemented, tested | `test_grants.py`, `test_banner_ax.py`. **Live 2026-11-29**: a grant for TextEdit showed the banner; a physical Control+Option+Esc stopped input, ended the grant at once, and the next input was refused |
+| Emergency stop (Control+Option+Esc only) | Implemented, tested | Fake desktop: the hotkey stops all input and ends grants, also mid-typing; input is refused while the hotkey is not held; the mouse stops nothing. **Live 2026-11-29**: a physical press stopped input and ended a grant. The screen-corner and mouse-movement stops were removed at the user's request |
+| `run_in_sandbox` (Docker) | Implemented, tested | `test_sandbox.py`; Docker Desktop for Mac is found and fingerprinted. The real-container test was skipped (Docker was not running) |
+| `setup`, `doctor`, `config`, `audit` | Implemented, tested | Dry run on this Mac (finds Claude Desktop's config); `doctor` passes with a live MCP handshake |
+| Claude Code guard (hook) | Implemented, tested | `test_guard.py`, including the case and Unicode bypasses APFS allows. **Installed and live 2026-11-29**: `doctor` runs the installed hook; Claude Code asks before every command |
+| Claude Code end to end | Tested | Live: headless Claude Code 2.1.332 found TODOs in a scratch workspace; **2026-11-29**, an interactive Claude Code session on the installed server called `get_platform_info` and listed the workspace. No API key |
+| Claude Desktop end to end | **Not tested** | `setup` can register it (`--clients desktop`); not used on this Mac |
 
 ## Not implemented yet
 
 - Deleting files or directories, and overwriting a whole file in one call
-- Launching a program with a file or arguments (`launch_app` starts it empty)
+- Launching an app with a document or arguments (`launch_app` opens it empty)
 - Approval rules finer than per capability (for example, auto-approving `pytest` only)
-- Commands on the PC itself: they run only in the Docker sandbox
+- Commands on the Mac itself: they run only in the Docker sandbox
 - Running the server as a separate low-privilege user
 - A tamper-proof audit log
 - Non-stdio transports (HTTP), and therefore one shared server process for both clients
-- macOS
+- Windows and Linux (the Windows version is in Git history)
 
 ## License
 

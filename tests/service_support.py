@@ -45,7 +45,7 @@ def service(
 
 
 class Dialog:
-    """A stand-in for the Windows approval dialog that answers as told and records questions."""
+    """A stand-in for the Mac approval dialog that answers as told and records questions."""
 
     def __init__(self, answer: DialogAnswer = "yes") -> None:
         self.answer: DialogAnswer = answer
@@ -56,10 +56,10 @@ class Dialog:
         return self.answer
 
 
-# A fixed size, between what limits_for_screen gives 1920x1080 screens at 100% and 125%,
-# so that tests do not depend on the screen of the machine running them.
+# A fixed size, larger than the Mac dialog's own limits, so that tests can show requests of
+# a realistic size whatever the defaults are.
 TEST_DIALOG_LIMITS = DisplayLimits(
-    "the Windows approval dialog", width=76, max_lines=40, max_chars=3040
+    "the Mac approval dialog", width=76, max_lines=40, max_chars=3040
 )
 
 

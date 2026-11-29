@@ -11,7 +11,6 @@ import ast
 import contextlib
 import json
 import os
-import stat
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -20,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from support import junction, link_directory, link_file, short_name, write
+from support import link_directory, link_file, write
 from universal_ai_tools import filesystem as filesystem_module
 from universal_ai_tools import workspace as workspace_module
 from universal_ai_tools.config import ENV_WORKSPACE, load_config
@@ -573,7 +572,7 @@ def test_symlink_to_inside_file_is_refused_too(workspace: Workspace, root: Path)
     write(root / "real.txt", MARKER)
     link_file(root / "alias.txt", root / "real.txt")
 
-    with pytest.raises(WorkspaceError, match="refusing to follow symlink or junction"):
+    with pytest.raises(WorkspaceError, match="refusing to follow symlink"):
         read_file(workspace, "alias.txt")
     assert [m.path for m in search_files(workspace, MARKER).matches] == ["real.txt"]
 
@@ -582,7 +581,7 @@ def test_directory_link_is_refused_by_every_operation(
     workspace: Workspace, root: Path, outside: Path
 ) -> None:
     link_directory(root / "escape", outside)
-    denied = "refusing to follow symlink or junction: 'escape'"
+    denied = "refusing to follow symlink: 'escape'"
 
     with pytest.raises(WorkspaceError, match=denied):
         read_file(workspace, "escape/secret.txt")
@@ -596,27 +595,6 @@ def test_directory_link_is_refused_by_every_operation(
     assert search_files(workspace, MARKER).matches == []
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="junctions are a Windows feature")
-def test_junction_is_refused_by_every_operation(
-    workspace: Workspace, root: Path, outside: Path
-) -> None:
-    junction(root / "escape", outside)
-    denied = "refusing to follow symlink or junction: 'escape'"
-
-    assert [(e.path, e.type) for e in list_files(workspace).entries] == [("escape", "symlink")]
-    with pytest.raises(WorkspaceError, match=denied):
-        read_file(workspace, "escape/secret.txt")
-    with pytest.raises(WorkspaceError, match=denied):
-        list_files(workspace, "escape")
-    with pytest.raises(WorkspaceError, match=denied):
-        search_files(workspace, MARKER, "escape")
-    with pytest.raises(WorkspaceError, match=denied):
-        write_file(workspace, "escape/new.txt", "x")
-    result = search_files(workspace, MARKER)
-    assert result.matches == []
-    assert result.skipped.symlinks == 1
-
-
 def test_link_to_metadata_inside_the_workspace_is_refused(workspace: Workspace, root: Path) -> None:
     write(root / ".git" / "config", MARKER)
     link_directory(root / "alias", root / ".git")
@@ -626,98 +604,7 @@ def test_link_to_metadata_inside_the_workspace_is_refused(workspace: Workspace, 
     assert search_files(workspace, MARKER).matches == []
 
 
-def test_symlink_tests_use_real_nt_symlinks(root: Path, outside: Path) -> None:
-    """On Windows the symlink tests mean nothing unless these are true NT symlinks."""
-    if sys.platform != "win32":
-        pytest.skip("NT symlinks are a Windows feature")
-    symlink_tag = 0xA000000C  # IO_REPARSE_TAG_SYMLINK
-    link_file(root / "file-link", outside / "secret.txt")
-    link_directory(root / "directory-link", outside)
-
-    for name in ("file-link", "directory-link"):
-        st = os.lstat(root / name)
-        assert st.st_reparse_tag == symlink_tag, name
-        assert stat.S_ISLNK(st.st_mode), name
-
-
 # Windows 8.3 aliases
-
-
-@pytest.mark.parametrize(
-    "name",
-    [
-        ".env",
-        ".env.production",
-        "deployment.pem",
-        "credentials.json",
-        "secrets.yaml",
-        "terraform.tfstate",
-        "production.tfvars",
-        ".git-credentials",
-        ".npmrc",
-    ],
-)
-def test_short_name_alias_of_sensitive_file_is_refused(
-    workspace: Workspace, root: Path, name: str
-) -> None:
-    target = write(root / name, MARKER)
-    alias = short_name(target)
-
-    with pytest.raises(WorkspaceError, match="reading sensitive files is not allowed") as excinfo:
-        read_file(workspace, alias)
-
-    assert MARKER not in str(excinfo.value)
-
-
-@pytest.mark.parametrize("name", METADATA_DIRECTORIES)
-def test_short_name_alias_of_metadata_directory_is_refused(
-    workspace: Workspace, root: Path, name: str
-) -> None:
-    write(root / name / "config", MARKER)
-    alias = short_name(root / name)
-
-    with pytest.raises(WorkspaceError, match=METADATA_DENIED):
-        read_file(workspace, f"{alias}/config")
-    with pytest.raises(WorkspaceError, match=METADATA_DENIED):
-        list_files(workspace, alias)
-    with pytest.raises(WorkspaceError, match=METADATA_DENIED):
-        search_files(workspace, MARKER, alias)
-    with pytest.raises(WorkspaceError, match=METADATA_DENIED):
-        write_file(workspace, f"{alias}/new.txt", "x")
-    assert sorted(os.listdir(root / name)) == ["config"]
-
-
-@pytest.mark.parametrize("name", METADATA_DIRECTORIES)
-def test_short_name_alias_of_metadata_file_is_refused(
-    workspace: Workspace, root: Path, name: str
-) -> None:
-    target = write(root / name, MARKER)
-    alias = short_name(target)
-
-    with pytest.raises(WorkspaceError, match=METADATA_DENIED):
-        read_file(workspace, alias)
-
-
-@pytest.mark.parametrize("name", SENSITIVE_DIRECTORIES)
-def test_short_name_alias_of_sensitive_directory_is_refused(
-    workspace: Workspace, root: Path, name: str
-) -> None:
-    write(root / name / "config", MARKER)
-    alias = short_name(root / name)
-
-    with pytest.raises(WorkspaceError, match=SENSITIVE_DENIED):
-        read_file(workspace, f"{alias}/config")
-    with pytest.raises(WorkspaceError, match=SENSITIVE_DENIED):
-        list_files(workspace, alias)
-    with pytest.raises(WorkspaceError, match=SENSITIVE_DENIED):
-        write_file(workspace, f"{alias}/new.txt", "x")
-
-
-def test_short_name_of_an_ordinary_file_still_works(workspace: Workspace, root: Path) -> None:
-    """Control: the real-path check refuses by policy, not because an alias was used."""
-    target = write(root / "ordinary-long-name.txt", MARKER)
-
-    assert read_file(workspace, short_name(target)).content == MARKER
 
 
 # Races: real changes on disk, between the check and the use
@@ -826,30 +713,6 @@ def test_pinned_directory_listing_never_shows_the_swap_target(
     assert [e.path for e in list_files(workspace, "sub").entries] == ["sub/inside.txt"]
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows handles pin the path")
-def test_every_pinned_component_blocks_rename_on_windows(
-    workspace: Workspace, root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    write(root / "a" / "b" / "c.txt", "inside")
-    real_open = workspace_module._open_file
-    refused: list[str] = []
-
-    def rename_then_open(directory: workspace_module._Directory, name: str) -> int:
-        for path in (root / "a" / "b", root / "a"):
-            try:
-                path.rename(path.with_name(f"{path.name}-moved"))
-            except PermissionError:
-                refused.append(path.name)
-        return real_open(directory, name)
-
-    monkeypatch.setattr(workspace_module, "_open_file", rename_then_open)
-
-    assert read_file(workspace, "a/b/c.txt").content == "inside"
-    assert refused == ["b", "a"]
-    # Control: nothing else was holding them; the pin ended with the call.
-    (root / "a" / "b").rename(root / "a" / "b-moved")
-
-
 def test_file_swapped_for_symlink_before_open_is_refused(
     workspace: Workspace, root: Path, outside: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -865,28 +728,8 @@ def test_file_swapped_for_symlink_before_open_is_refused(
 
     monkeypatch.setattr(workspace_module, "_open_file", swap)
 
-    with pytest.raises(WorkspaceError, match=r"refusing to follow symlink or junction: 'a\.txt'"):
+    with pytest.raises(WorkspaceError, match=r"refusing to follow symlink: 'a\.txt'"):
         read_file(workspace, "a.txt")
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="junctions are a Windows feature")
-def test_file_swapped_for_junction_before_open_is_refused(
-    workspace: Workspace, root: Path, outside: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    write(root / "a.txt", "inside")
-    real_open = workspace_module._open_file
-
-    def swap(directory: workspace_module._Directory, name: str) -> int:
-        (root / "a.txt").unlink()
-        junction(root / "a.txt", outside)
-        return real_open(directory, name)
-
-    monkeypatch.setattr(workspace_module, "_open_file", swap)
-
-    with pytest.raises(WorkspaceError) as excinfo:
-        read_file(workspace, "a.txt")
-
-    assert MARKER not in str(excinfo.value)
 
 
 def test_file_swapped_for_hard_link_before_open_is_refused(
@@ -1012,54 +855,13 @@ def test_read_stops_at_the_limit_when_a_file_grows_after_the_size_check(
         read_file(workspace, "a.txt", limits=FilesystemLimits(max_read_bytes=10))
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows handle inspection")
-def test_redirect_seen_through_an_open_handle_is_refused(
-    workspace: Workspace, root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Simulated: reports a symlink's attributes, for machines that cannot create one."""
-    write(root / "a.txt", "inside")
-    symlink_tag = 0xA000000C
-    real = vars(workspace_module)["_attributes_of"]
-
-    def as_symlink(handle: int) -> object:
-        info = real(handle)
-        info.attributes |= workspace_module._FILE_ATTRIBUTE_REPARSE_POINT
-        info.reparse_tag = symlink_tag
-        return info
-
-    monkeypatch.setattr(workspace_module, "_attributes_of", as_symlink)
-
-    with pytest.raises(WorkspaceError, match="refusing to follow symlink or junction"):
-        read_file(workspace, "a.txt")
-
-
-def test_other_reparse_points_are_ordinary_files(workspace: Workspace, root: Path) -> None:
-    """A reparse point that is not a name surrogate, such as a cloud file, is not a link."""
-    assert workspace_module._is_redirect(0x400, 0xA0000003) is True
-    assert workspace_module._is_redirect(0x400, 0xA000000C) is True
-    assert workspace_module._is_redirect(0x400, 0x9000001A) is False
-    assert workspace_module._is_redirect(0x20, 0) is False
-
-
 def open_handles() -> int:
-    """Return how many descriptors or handles this process has open."""
-    if sys.platform == "win32":
-        import ctypes
-        from ctypes import wintypes
-
-        count = wintypes.DWORD()
-        kernel32 = ctypes.WinDLL("kernel32")
-        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-        kernel32.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-        assert kernel32.GetProcessHandleCount(kernel32.GetCurrentProcess(), ctypes.byref(count))
-        return count.value
-    if sys.platform == "linux":
-        return len(os.listdir("/proc/self/fd"))
-    pytest.skip("no handle count on this platform")
+    """Return how many file descriptors this process has open."""
+    return len(os.listdir("/dev/fd"))
 
 
 def test_no_operation_leaks_a_handle(workspace: Workspace, root: Path, outside: Path) -> None:
-    """A leaked Windows handle would pin a directory until the server exits."""
+    """A leaked descriptor would keep a directory open until the server exits."""
     write(root / "a" / "b" / "ok.txt", "needle")
     write(root / "a" / ".env", "needle")
     write(root / "a" / "big.txt", "x" * 100)
@@ -1353,28 +1155,11 @@ def test_name_with_a_newline_cannot_forge_a_second_entry(workspace: Workspace, r
     assert [e.path for e in list_files(workspace).entries] == ["a\\x0afake-entry.txt"]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX names are raw bytes")
-def test_undecodable_name_can_be_listed_and_serialized(workspace: Workspace, root: Path) -> None:
-    with open(os.path.join(os.fsencode(root), b"bad\xff.txt"), "wb") as handle:
-        handle.write(b"needle")
-
-    listing = list_files(workspace)
-    found = search_files(workspace, "needle")
-
-    assert [e.path for e in listing.entries] == ["bad\\udcff.txt"]
-    assert [m.path for m in found.matches] == ["bad\\udcff.txt"]
-    json.loads(listing.model_dump_json())
-    json.loads(found.model_dump_json())
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="NTFS names can hold lone surrogates")
-def test_lone_surrogate_name_can_be_listed_and_serialized(workspace: Workspace, root: Path) -> None:
-    write(root / "bad\ud800.txt", "needle")
-
-    listing = list_files(workspace)
-
-    assert [e.path for e in listing.entries] == ["bad\\ud800.txt"]
-    json.loads(listing.model_dump_json())
+def test_apfs_refuses_undecodable_names(tmp_path: Path) -> None:
+    """APFS stores names as UTF-8 and refuses any other bytes, so no workspace entry can have
+    a name the tools could not decode."""
+    with pytest.raises(OSError, match="Illegal byte sequence"):
+        (tmp_path / os.fsdecode(b"bad\xff.txt")).write_bytes(b"x")
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows encodes any string as a path")

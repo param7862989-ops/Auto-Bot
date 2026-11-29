@@ -26,18 +26,20 @@ kept up to date while it runs (``_Runtime.refresh``, called before every check):
   not exist yet;
 * ``sys.prefix``, ``sys.base_prefix`` (and the exec prefixes), and the interpreter's
   directory: the virtual environment, its ``pyvenv.cfg``, and the base installation;
-* places from which Windows runs things by itself (``autostart_paths``): the per-user and
-  all-users Startup folders, and the folders holding PowerShell profiles. A file put there
-  would run a program later, which is command execution by another route;
+* places from which macOS runs things by itself (``autostart_paths``): the LaunchAgents
+  and LaunchDaemons folders, the login-items database, and Folder Action scripts. A file
+  put there would run a program later, which is command execution by another route;
 * in file mode, the config file, its directory, the audit log and its rotation and lock
   files, and Claude's own settings (``claude_configuration_paths``).
 
-Every location is reduced to its real path (links and junctions resolved, Windows 8.3
-short names expanded) and compared case-insensitively on Windows, and ``Workspace`` compares
-it with the real path of what it actually opened, so an alias, a junction, or a different
-spelling of the same directory is caught.
+Every location is reduced to its real path (symlinks resolved) and compared
+case-insensitively and with Unicode normalization (APFS volumes are case-insensitive and
+normalization-insensitive by default, so ``Settings.json``, ``SETTINGS.JSON``, and the
+decomposed spelling of an accented name are the same file), and ``Workspace`` compares it
+with the real path of what it actually opened, so a symlink or a different spelling of the
+same directory is caught.
 
-A directory on ``sys.path`` or a Python prefix (``/usr`` for a system Python on Linux) that
+A directory on ``sys.path`` or a Python prefix (``/usr`` for the system Python) that
 strictly contains the workspace does not make the whole workspace protected: Python uses
 only the entries directly inside such a directory, and none of those is inside the
 workspace. A protected location of any other kind that contains the workspace (the
@@ -58,6 +60,7 @@ import os
 import site
 import sys
 import threading
+import unicodedata
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -72,18 +75,21 @@ IMPORT_PATH = "a directory the server imports code from"
 PYTHON_ENVIRONMENT = "the Python environment that runs the server"
 SERVER_CONFIGURATION = "the server's configuration or audit log"
 CLIENT_SETTINGS = "Claude's own settings"
-AUTOSTART = "a place from which Windows or PowerShell runs programs by itself"
+AUTOSTART = "a place from which macOS runs programs by itself"
 
 MAX_PTH_BYTES = 64 * 1024
 
 
 def normalize(path: str | os.PathLike[str]) -> str:
-    """The form protected locations are compared in: real, absolute, normalized, case-folded."""
-    text = os.fspath(path)
-    if text.startswith("\\\\?\\UNC\\"):
-        text = "\\\\" + text[len("\\\\?\\UNC\\") :]
-    text = text.removeprefix("\\\\?\\")
-    return os.path.normcase(os.path.normpath(text))
+    """The form protected locations are compared in: absolute, normalized, Unicode NFD, and
+    case-folded.
+
+    ``os.path.normcase`` does nothing on macOS, but APFS ignores case and Unicode
+    normalization by default: without folding, ``~/.CLAUDE`` would not match ``~/.claude``.
+    Folding on a case-sensitive volume only makes more paths match, so it only protects more.
+    """
+    text = os.path.normpath(os.fspath(path))
+    return unicodedata.normalize("NFD", text).casefold()
 
 
 def _real(path: str | os.PathLike[str]) -> str:
@@ -391,87 +397,31 @@ def _editable_locations(name: str, module: object) -> list[str]:
 
 
 def autostart_paths() -> list[Path]:
-    """Folders from which Windows or PowerShell starts programs without being asked."""
-    if sys.platform != "win32":
-        home = Path.home()
-        return [home / ".config" / "autostart"]
-    found: list[Path] = []
-    startup = _known_folder("{B97D20BB-F46A-4C97-BA10-5E3608430854}")
-    common_startup = _known_folder("{82A5EA35-D9CD-47C5-9629-E15D2F714E6E}")
-    documents = _known_folder("{FDD39AD0-238F-46AF-ADB4-6C85480369C7}")
-    appdata = os.environ.get("APPDATA")
-    programdata = os.environ.get("PROGRAMDATA")
-    startup_suffix = Path("Microsoft", "Windows", "Start Menu", "Programs", "Startup")
-    if startup is None and appdata:
-        startup = Path(appdata) / startup_suffix
-    if common_startup is None and programdata:
-        common_startup = Path(programdata) / startup_suffix
-    if documents is None:
-        documents = Path.home() / "Documents"
-    for path in (startup, common_startup):
-        if path is not None:
-            found.append(path)
-    found += [documents / "WindowsPowerShell", documents / "PowerShell"]
-    return found
+    """Places from which macOS runs programs by itself, without being asked.
 
-
-if sys.platform == "win32":
-
-    def _known_folder(guid: str) -> Path | None:
-        """A Windows known folder's path, or None if it cannot be read."""
-        import ctypes
-        import uuid
-        from ctypes import wintypes
-
-        class _GUID(ctypes.Structure):
-            _fields_ = (
-                ("Data1", wintypes.DWORD),
-                ("Data2", wintypes.WORD),
-                ("Data3", wintypes.WORD),
-                ("Data4", ctypes.c_ubyte * 8),
-            )
-
-        folder = _GUID.from_buffer_copy(uuid.UUID(guid).bytes_le)
-        pointer = ctypes.c_wchar_p()
-        try:
-            shell32 = ctypes.WinDLL("shell32")
-            ole32 = ctypes.WinDLL("ole32")
-            result = shell32.SHGetKnownFolderPath(
-                ctypes.byref(folder), 0, None, ctypes.byref(pointer)
-            )
-        except (AttributeError, OSError):
-            return None
-        try:
-            if result != 0 or not pointer.value:
-                return None
-            return Path(pointer.value)
-        finally:
-            ole32.CoTaskMemFree(pointer)
-
-else:
-
-    def _known_folder(guid: str) -> Path | None:
-        return None
+    A property list put in a LaunchAgents or LaunchDaemons folder starts a program at login
+    or at boot; the background task database lists login items; Folder Action scripts run
+    when a folder changes. A file put there would run a program later, which is command
+    execution by another route.
+    """
+    home = Path.home()
+    return [
+        home / "Library" / "LaunchAgents",
+        Path("/Library/LaunchAgents"),
+        Path("/Library/LaunchDaemons"),
+        home / "Library" / "Application Support" / "com.apple.backgroundtaskmanagementagent",
+        home / "Library" / "Scripts" / "Folder Action Scripts",
+    ]
 
 
 def claude_configuration_paths(home: Path | None = None) -> list[Path]:
     """Where Claude Desktop and Claude Code keep their settings, existing or not."""
     home = home or Path.home()
-    paths = [home / ".claude", home / ".claude.json"]
-    if sys.platform == "win32":
-        appdata = os.environ.get("APPDATA")
-        local = os.environ.get("LOCALAPPDATA")
-        if appdata:
-            paths.append(Path(appdata) / "Claude")
-        if local:
-            packages = Path(local) / "Packages"
-            with contextlib.suppress(OSError):
-                paths += sorted(packages.glob("Claude_*"))
-    elif sys.platform == "darwin":
-        paths.append(home / "Library" / "Application Support" / "Claude")
-    else:
-        paths.append(home / ".config" / "Claude")
-    return paths
+    return [
+        home / ".claude",
+        home / ".claude.json",
+        home / "Library" / "Application Support" / "Claude",
+    ]
 
 
 def import_path_contains(directory: Path) -> bool:

@@ -10,9 +10,10 @@ per call from ``[approval] channel`` in the config file:
   MCP 2026-07-28, which forbids a server-initiated request mid-call, the call returns an
   ``InputRequiredResult``; the client asks the human and retries the same call with the
   answer (see ``gate.py``).
-* **A Windows dialog on this PC** (``DesktopDialogChannel``), a topmost Yes/No message box
-  owned by the server process, with No as the default button. It works the same whatever the
-  client is. It is dismissed as No when the time limit passes or the call is cancelled.
+* **A dialog on this Mac** (``DesktopDialogChannel``), a system alert
+  (``CFUserNotification``) with two buttons, "Don't Allow" (the default, so Return refuses)
+  and "Allow". It works the same whatever the client is. It is withdrawn, which counts as
+  no, when the time limit passes or the call is cancelled.
 
 Only ``ApprovalDecision.APPROVED`` lets a call run. Denied, dismissed, cancelled, timed out,
 malformed, unavailable, too large to show: all mean no. Neither the model nor anything it
@@ -37,9 +38,9 @@ the same:
 
 Every channel has display limits (``DisplayLimits``): a line width and a number of lines and
 characters it can show at once. A request that does not fit is not shortened; it is refused
-(``ApprovalDecision.TOO_LARGE``) with a message saying so, and nothing runs. The Windows
-dialog's limits come from the screen's work area and the message font, conservatively; the
-client's are fixed (``CLIENT_DIALOG_LIMITS``), because MCP gives a server no way to learn how
+(``ApprovalDecision.TOO_LARGE``) with a message saying so, and nothing runs. The Mac
+alert's limits are fixed and conservative (``DEFAULT_DESKTOP_DIALOG_LIMITS``); the client's
+are fixed (``CLIENT_DIALOG_LIMITS``), because MCP gives a server no way to learn how
 much of a message a client displays. That a client really shows a message of that size in
 full has not been verified for Claude Code or Claude Desktop.
 """
@@ -47,8 +48,6 @@ full has not been verified for Claude Code or Claude Desktop.
 from __future__ import annotations
 
 import logging
-import math
-import sys
 import textwrap
 import threading
 import unicodedata
@@ -151,7 +150,7 @@ CLIENT_DIALOG_LIMITS = DisplayLimits(
     "the client's approval dialog", width=100, max_lines=200, max_chars=20_000
 )
 DEFAULT_DESKTOP_DIALOG_LIMITS = DisplayLimits(
-    "the Windows approval dialog", width=60, max_lines=24, max_chars=24 * 60
+    "the Mac approval dialog", width=56, max_lines=30, max_chars=30 * 56
 )
 
 
@@ -481,7 +480,7 @@ def decision_from_elicit_result(response: ElicitResult) -> ApprovalDecision:
     return ApprovalDecision.APPROVED if form.decision == "approve" else ApprovalDecision.DENIED
 
 
-# A dialog on this PC.
+# A dialog on this Mac.
 
 DialogAnswer = Literal["yes", "no", "dismissed", "unavailable"]
 
@@ -490,22 +489,29 @@ DialogAnswer = Literal["yes", "no", "dismissed", "unavailable"]
 class DialogHandle:
     """Lets another thread close an open dialog, which then counts as No."""
 
+    timeout_seconds: float = 120
+    """How long the dialog may stay up on its own, even if nobody closes it."""
     _lock: threading.Lock = field(default_factory=threading.Lock)
-    _thread_id: int | None = None
+    _cancel: Callable[[], None] | None = None
     _closed: bool = False
 
-    def opened(self, thread_id: int) -> bool:
-        """Record the dialog's thread. False if it was closed before it opened."""
+    def opened(self, cancel: Callable[[], None]) -> bool:
+        """Record how to withdraw the open dialog. False if it was closed before it opened."""
         with self._lock:
-            self._thread_id = thread_id
+            self._cancel = cancel
             return not self._closed
 
     def close(self) -> None:
+        # Cancelled under the lock, so it cannot run after ``finished`` released the dialog.
         with self._lock:
             self._closed = True
-            thread_id = self._thread_id
-        if thread_id is not None:
-            _dismiss_dialogs_of_thread(thread_id)
+            if self._cancel is not None:
+                self._cancel()
+
+    def finished(self) -> None:
+        """The dialog is about to be released: from now on ``close`` must not touch it."""
+        with self._lock:
+            self._cancel = None
 
     @property
     def closed(self) -> bool:
@@ -517,10 +523,10 @@ ShowDialog = Callable[[str, DialogHandle], DialogAnswer]
 
 
 class DesktopDialogChannel:
-    """A Yes/No dialog on this PC's desktop, owned by the server process."""
+    """A two-button alert on this Mac's screen, shown for the server process."""
 
     name = "desktop_dialog"
-    closing = "Allow this action? Yes runs it; No refuses it."
+    closing = "Allow this action? Allow runs it; Don't Allow refuses it."
 
     def __init__(
         self,
@@ -529,7 +535,7 @@ class DesktopDialogChannel:
         timeout_seconds: float = 120,
         limits: DisplayLimits | None = None,
     ) -> None:
-        self._show = show or show_windows_dialog
+        self._show = show or show_mac_dialog
         self._timeout = timeout_seconds
         self._limits = limits
 
@@ -537,7 +543,7 @@ class DesktopDialogChannel:
         return self._limits if self._limits is not None else desktop_dialog_limits()
 
     async def request_approval(self, request: ApprovalRequest, message: str) -> ApprovalDecision:
-        handle = DialogHandle()
+        handle = DialogHandle(timeout_seconds=self._timeout)
         answer: DialogAnswer = "dismissed"
         timed_out = False
         try:
@@ -547,7 +553,7 @@ class DesktopDialogChannel:
                 )
             timed_out = scope.cancelled_caught
         finally:
-            # On timeout or cancellation the dialog is still open in its thread: close it.
+            # On timeout or cancellation the dialog is still open in its thread: withdraw it.
             if timed_out or answer == "dismissed":
                 handle.close()
         if timed_out:
@@ -561,167 +567,165 @@ class DesktopDialogChannel:
         return ApprovalDecision.CANCELLED
 
 
-def desktop_dialog_available() -> bool:
-    """Whether this process can show a dialog to an interactive user."""
-    if sys.platform != "win32":
-        return False
-    import ctypes
+def desktop_dialog_limits() -> DisplayLimits:
+    """How much the Mac alert shows in full. Fixed: the alert wraps text at a fixed width."""
+    return DEFAULT_DESKTOP_DIALOG_LIMITS
 
+
+def desktop_dialog_available() -> bool:
+    """Whether this process runs in a logged-in graphical session that can show an alert.
+
+    False over SSH, in a background session, or before login: there is no window server
+    session to show the alert in, so nobody could answer it.
+    """
     try:
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        # A service or a disconnected session has no visible input desktop.
-        desktop = user32.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
-        if not desktop:
-            return False
-        user32.CloseDesktop(desktop)
-    except OSError:
+        session = _cg.CGSessionCopyCurrentDictionary()
+    except (AttributeError, OSError):
         return False
+    if not session:
+        return False
+    _cf.CFRelease(session)
     return True
 
 
-def limits_for_screen(work_width: int, work_height: int, font_height: int) -> DisplayLimits:
-    """Conservative limits for a message box on a work area of this size, in its font.
+import ctypes  # noqa: E402
 
-    A message box grows to fit its text up to the work area and clips what does not fit.
-    Assumed, generously: a box at most 5/8 of the work area wide, 200 pixels of title bar,
-    icon, buttons, and margins, lines 1.5 times the font height, and every character as
-    wide as the font is high. Clamped to 40-90 cells and 12-60 lines.
+_cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+_cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+_cg.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
+_cg.CGSessionCopyCurrentDictionary.argtypes = []
+_cf.CFRelease.argtypes = [ctypes.c_void_p]
+_cf.CFRelease.restype = None
+_cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+_cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+_cf.CFDictionaryCreate.restype = ctypes.c_void_p
+_cf.CFDictionaryCreate.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_long,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+]
+_cf.CFUserNotificationCreate.restype = ctypes.c_void_p
+_cf.CFUserNotificationCreate.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_double,
+    ctypes.c_ulong,
+    ctypes.POINTER(ctypes.c_int32),
+    ctypes.c_void_p,
+]
+_cf.CFUserNotificationReceiveResponse.restype = ctypes.c_int32
+_cf.CFUserNotificationReceiveResponse.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_double,
+    ctypes.POINTER(ctypes.c_ulong),
+]
+_cf.CFUserNotificationCancel.restype = ctypes.c_int32
+_cf.CFUserNotificationCancel.argtypes = [ctypes.c_void_p]
+
+_UTF8 = 0x08000100
+_CAUTION_ALERT_LEVEL = 2
+_DEFAULT_RESPONSE = 0
+_ALTERNATE_RESPONSE = 1
+_RESPONSE_MASK = 0x3
+
+
+def answer_from_response(received: int, flags: int, *, closed: bool) -> DialogAnswer:
+    """What the alert's answer means. Only the "Allow" button (the alternate one) is yes.
+
+    The default button ("Don't Allow") is what Return presses. A withdrawn alert (timeout,
+    cancellation) answers with the cancel response, or fails to answer at all.
     """
-    font = max(abs(font_height), 8)
-    line_height = math.ceil(font * 1.5)
-    lines = (work_height - 200) // line_height
-    cells = (work_width * 5 // 8 - 120) // font
-    width = min(max(cells, 40), 90)
-    max_lines = min(max(lines, 12), 60)
-    return DisplayLimits(
-        "the Windows approval dialog", width=width, max_lines=max_lines, max_chars=width * max_lines
-    )
-
-
-if sys.platform == "win32":
-    import ctypes
-    from ctypes import wintypes
-
-    _user32 = ctypes.WinDLL("user32", use_last_error=True)
-    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _MessageBoxW = _user32.MessageBoxW
-    _MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
-    _MessageBoxW.restype = ctypes.c_int
-    _EnumThreadWindows = _user32.EnumThreadWindows
-    _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    _EnumThreadWindows.argtypes = [wintypes.DWORD, _WNDENUMPROC, wintypes.LPARAM]
-    _PostMessageW = _user32.PostMessageW
-    _PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    _SystemParametersInfoW = _user32.SystemParametersInfoW
-    _SystemParametersInfoW.argtypes = [
-        wintypes.UINT,
-        wintypes.UINT,
-        ctypes.c_void_p,
-        wintypes.UINT,
-    ]
-    _SystemParametersInfoW.restype = wintypes.BOOL
-
-    class _LOGFONTW(ctypes.Structure):
-        _fields_ = (
-            ("lfHeight", wintypes.LONG),
-            ("lfWidth", wintypes.LONG),
-            ("lfEscapement", wintypes.LONG),
-            ("lfOrientation", wintypes.LONG),
-            ("lfWeight", wintypes.LONG),
-            ("lfItalic", wintypes.BYTE),
-            ("lfUnderline", wintypes.BYTE),
-            ("lfStrikeOut", wintypes.BYTE),
-            ("lfCharSet", wintypes.BYTE),
-            ("lfOutPrecision", wintypes.BYTE),
-            ("lfClipPrecision", wintypes.BYTE),
-            ("lfQuality", wintypes.BYTE),
-            ("lfPitchAndFamily", wintypes.BYTE),
-            ("lfFaceName", wintypes.WCHAR * 32),
-        )
-
-    class _NONCLIENTMETRICSW(ctypes.Structure):
-        _fields_ = (
-            ("cbSize", wintypes.UINT),
-            ("iBorderWidth", ctypes.c_int),
-            ("iScrollWidth", ctypes.c_int),
-            ("iScrollHeight", ctypes.c_int),
-            ("iCaptionWidth", ctypes.c_int),
-            ("iCaptionHeight", ctypes.c_int),
-            ("lfCaptionFont", _LOGFONTW),
-            ("iSmCaptionWidth", ctypes.c_int),
-            ("iSmCaptionHeight", ctypes.c_int),
-            ("lfSmCaptionFont", _LOGFONTW),
-            ("iMenuWidth", ctypes.c_int),
-            ("iMenuHeight", ctypes.c_int),
-            ("lfMenuFont", _LOGFONTW),
-            ("lfStatusFont", _LOGFONTW),
-            ("lfMessageFont", _LOGFONTW),
-            ("iPaddedBorderWidth", ctypes.c_int),
-        )
-
-    _SPI_GETWORKAREA = 0x0030
-    _SPI_GETNONCLIENTMETRICS = 0x0029
-    _MB_YESNO = 0x4
-    _MB_ICONWARNING = 0x30
-    _MB_DEFBUTTON2 = 0x100
-    _MB_SETFOREGROUND = 0x10000
-    _MB_TOPMOST = 0x40000
-    _IDYES = 6
-    _IDNO = 7
-    _WM_COMMAND = 0x0111
-
-    def desktop_dialog_limits() -> DisplayLimits:
-        """Limits for the message box on this screen; the defaults if they cannot be read."""
-        area = wintypes.RECT()
-        metrics = _NONCLIENTMETRICSW()
-        metrics.cbSize = ctypes.sizeof(_NONCLIENTMETRICSW)
-        if not _SystemParametersInfoW(_SPI_GETWORKAREA, 0, ctypes.byref(area), 0):
-            return DEFAULT_DESKTOP_DIALOG_LIMITS
-        if not _SystemParametersInfoW(
-            _SPI_GETNONCLIENTMETRICS, metrics.cbSize, ctypes.byref(metrics), 0
-        ):
-            return DEFAULT_DESKTOP_DIALOG_LIMITS
-        return limits_for_screen(
-            area.right - area.left, area.bottom - area.top, metrics.lfMessageFont.lfHeight
-        )
-
-    def show_windows_dialog(text: str, handle: DialogHandle) -> DialogAnswer:
-        if not handle.opened(_kernel32.GetCurrentThreadId()):
-            return "dismissed"
-        result = _MessageBoxW(
-            None,
-            text,
-            APPROVAL_DIALOG_TITLE,
-            _MB_YESNO | _MB_ICONWARNING | _MB_DEFBUTTON2 | _MB_SETFOREGROUND | _MB_TOPMOST,
-        )
-        if result == 0:
-            return "unavailable"
-        if handle.closed:
-            return "dismissed"
-        if result == _IDYES:
-            return "yes"
-        if result == _IDNO:
-            return "no"
+    if received != 0 or closed:
         return "dismissed"
+    response = flags & _RESPONSE_MASK
+    if response == _ALTERNATE_RESPONSE:
+        return "yes"
+    if response == _DEFAULT_RESPONSE:
+        return "no"
+    return "dismissed"
 
-    def _dismiss_dialogs_of_thread(thread_id: int) -> None:
-        def answer_no(hwnd: int, _lparam: int) -> bool:
-            # The same as clicking No: a dismissed dialog never approves.
-            _PostMessageW(hwnd, _WM_COMMAND, _IDNO, 0)
-            return True
 
-        _EnumThreadWindows(thread_id, _WNDENUMPROC(answer_no), 0)
+def _constant(name: str) -> int:
+    value = ctypes.c_void_p.in_dll(_cf, name).value
+    if not value:
+        raise OSError(f"CoreFoundation has no {name}")
+    return value
 
-else:
 
-    def desktop_dialog_limits() -> DisplayLimits:
-        return DEFAULT_DESKTOP_DIALOG_LIMITS
+def _cf_string(text: str) -> int:
+    # NUL cannot be shown and would end the C string early; the approval text never has one
+    # (render_approval escapes control characters), but never let it truncate silently.
+    if "\x00" in text:
+        raise ValueError("dialog text must not contain NUL")
+    value = _cf.CFStringCreateWithCString(None, text.encode("utf-8"), _UTF8)
+    if not value:
+        raise OSError("cannot create the dialog text")
+    return value  # type: ignore[no-any-return]
 
-    def show_windows_dialog(text: str, handle: DialogHandle) -> DialogAnswer:
+
+def show_mac_dialog(text: str, handle: DialogHandle) -> DialogAnswer:
+    """Show the alert and wait for an answer. "Allow" is the only answer that is yes."""
+    try:
+        pairs = [
+            ("kCFUserNotificationAlertHeaderKey", APPROVAL_DIALOG_TITLE),
+            ("kCFUserNotificationAlertMessageKey", text),
+            # The default button answers Return: it must be the refusal.
+            ("kCFUserNotificationDefaultButtonTitleKey", "Don't Allow"),
+            ("kCFUserNotificationAlternateButtonTitleKey", "Allow"),
+        ]
+        keys = [_constant(key) for key, _value in pairs]
+    except (OSError, ValueError):
         return "unavailable"
-
-    def _dismiss_dialogs_of_thread(thread_id: int) -> None:
-        return None
+    values: list[int] = []
+    try:
+        for _key, label in pairs:
+            values.append(_cf_string(label))
+    except (OSError, ValueError):
+        for created in values:
+            _cf.CFRelease(created)
+        return "unavailable"
+    key_array = (ctypes.c_void_p * len(keys))(*keys)
+    value_array = (ctypes.c_void_p * len(values))(*values)
+    dictionary = _cf.CFDictionaryCreate(
+        None,
+        key_array,
+        value_array,
+        len(keys),
+        ctypes.addressof(ctypes.c_char.in_dll(_cf, "kCFTypeDictionaryKeyCallBacks")),
+        ctypes.addressof(ctypes.c_char.in_dll(_cf, "kCFTypeDictionaryValueCallBacks")),
+    )
+    for created in values:
+        _cf.CFRelease(created)
+    if not dictionary:
+        return "unavailable"
+    error = ctypes.c_int32(0)
+    notification = _cf.CFUserNotificationCreate(
+        None,
+        # Withdrawn by the system after this long even if this process is gone by then.
+        float(max(handle.timeout_seconds, 1.0)),
+        _CAUTION_ALERT_LEVEL,
+        ctypes.byref(error),
+        dictionary,
+    )
+    _cf.CFRelease(dictionary)
+    if not notification or error.value != 0:
+        if notification:
+            _cf.CFRelease(notification)
+        return "unavailable"
+    try:
+        if not handle.opened(lambda: _cf.CFUserNotificationCancel(notification)):
+            _cf.CFUserNotificationCancel(notification)
+            return "dismissed"
+        flags = ctypes.c_ulong(0)
+        received = _cf.CFUserNotificationReceiveResponse(notification, 0.0, ctypes.byref(flags))
+        return answer_from_response(received, flags.value, closed=handle.closed)
+    finally:
+        handle.finished()
+        # Withdrawing an answered alert is harmless; it guarantees none is left open.
+        _cf.CFUserNotificationCancel(notification)
+        _cf.CFRelease(notification)
 
 
 __all__ = [
@@ -747,6 +751,5 @@ __all__ = [
     "decision_from_responses",
     "desktop_dialog_available",
     "desktop_dialog_limits",
-    "limits_for_screen",
     "render_approval",
 ]

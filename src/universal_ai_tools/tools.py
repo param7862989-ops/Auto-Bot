@@ -165,6 +165,10 @@ class ToolSpec[InputT: BaseModel, OutputT: BaseModel]:
     always_ask: bool = False
     """A fresh approval for every call, whatever the capability's policy and any grant: for
     the tool that requests a grant."""
+    ask_each_time: Callable[[InputT], bool] | None = None
+    """For input tools: whether this particular call needs its own approval even under
+    ``once_per_session`` (a consequential action in a sensitive app,
+    ``desktop/sensitive.py``). If it raises, the call is asked."""
 
     def __post_init__(self) -> None:
         if _TOOL_NAME.fullmatch(self.name) is None:
@@ -405,6 +409,15 @@ class PlatformInfo(BaseModel):
     )
 
 
+class WorkspacePlatformInfo(PlatformInfo):
+    """Diagnostic information, with the workspace folder (file mode only)."""
+
+    workspace: str = Field(
+        description="The one folder the file tools work in, as an absolute path. Paths given "
+        "to the file tools are relative to it."
+    )
+
+
 def get_platform_info() -> PlatformInfo:
     """Return the application name, version, and operational status.
 
@@ -443,7 +456,13 @@ def build_registry(
     if trusted is not None:
         protected = protected.combined(trusted)
     workspace = Workspace(app.workspace_root, trusted=protected)
-    specs: list[ToolSpec[Any, Any]] = [_platform_info_spec(), *_read_specs(workspace, limits)]
+    # Only a server the user configured with a config file names its workspace: the
+    # environment mode stays as it always was, with no paths in its answers.
+    named = str(app.workspace_root) if service is not None and service.file_mode else None
+    specs: list[ToolSpec[Any, Any]] = [
+        _platform_info_spec(named),
+        *_read_specs(workspace, limits),
+    ]
     if app.enable_write_tools:
         specs.append(_write_spec(workspace, limits))
     if service is not None and service.file_mode:
@@ -458,7 +477,7 @@ def build_registry(
 
             specs += desktop_tools.specs(service, workspace=workspace)
         if service.sandbox.enabled:
-            # Commands in a Docker container (sandbox.py), never on the PC itself. The module
+            # Commands in a Docker container (sandbox.py), never on the Mac itself. The module
             # that starts docker is imported only here.
             from universal_ai_tools import sandbox
 
@@ -476,21 +495,44 @@ def _read_only(title: str) -> ToolAnnotations:
     )
 
 
-def _platform_info_spec() -> ToolSpec[PlatformInfoInput, PlatformInfo]:
-    def handler(_arguments: PlatformInfoInput) -> PlatformInfo:
-        return get_platform_info()
+def _platform_info_spec(
+    workspace_root: str | None = None,
+) -> ToolSpec[PlatformInfoInput, PlatformInfo]:
+    """``workspace_root`` given: the answer also names the workspace folder."""
+    if workspace_root is None:
 
-    return ToolSpec(
-        name="get_platform_info",
-        title="Get platform info",
-        description=(
+        def handler(_arguments: PlatformInfoInput) -> PlatformInfo:
+            return get_platform_info()
+
+        description = (
             "Return diagnostic information about the Universal AI Tools server: its "
             "application name, version, and operational status. Takes no arguments, "
             "is read-only, and does not access files, the network, or secrets. Use it "
             "to confirm the server is connected and to check which version is running."
-        ),
+        )
+        output_model: type[PlatformInfo] = PlatformInfo
+    else:
+        named = workspace_root
+
+        def handler(_arguments: PlatformInfoInput) -> PlatformInfo:
+            info = get_platform_info()
+            return WorkspacePlatformInfo(**info.model_dump(), workspace=named)
+
+        description = (
+            "Return diagnostic information about the Universal AI Tools server: its "
+            "application name, version, operational status, and the workspace folder the "
+            "file tools work in. Takes no arguments, is read-only, and does not access "
+            "files, the network, or secrets. Use it to confirm the server is connected, to "
+            "check which version is running, and to tell the user which folder you can use."
+        )
+        output_model = WorkspacePlatformInfo
+
+    return ToolSpec(
+        name="get_platform_info",
+        title="Get platform info",
+        description=description,
         input_model=PlatformInfoInput,
-        output_model=PlatformInfo,
+        output_model=output_model,
         handler=handler,
         risk=ToolRisk.READ_ONLY,
         annotations=_read_only("Get platform info"),
@@ -532,8 +574,8 @@ def _read_specs(workspace: Workspace, limits: FilesystemLimits) -> list[ToolSpec
             description=(
                 "List files and directories in the authorized workspace, or in a subdirectory "
                 "of it given as a relative path. Returns relative paths with each entry's type "
-                "('file', 'directory', 'symlink', 'other') and file sizes. Symlinks and "
-                "junctions are reported but never followed. Names of credential files and "
+                "('file', 'directory', 'symlink', 'other') and file sizes. Symlinks are "
+                "reported but never followed. Names of credential files and "
                 "repository metadata are shown, but nothing inside .git, .hg, or .svn is. "
                 f"Results are sorted and capped at max_entries (at most "
                 f"{limits.max_list_entries}) and {limits.max_response_bytes} bytes of JSON; "
@@ -630,7 +672,7 @@ def _write_spec(
             "directories, so the parent directory must already exist. Content is written "
             "exactly as given, without a BOM, up to "
             f"{limits.max_write_bytes} bytes as UTF-8; NUL characters are refused. Paths "
-            "outside the workspace, symlinks and junctions, credential files such as .env or "
+            "outside the workspace, symlinks, credential files such as .env or "
             "*.pem, sensitive directories such as .ssh, repository metadata such as .git, and "
             "excluded directories such as .venv, node_modules, and caches are refused with an "
             "error. Returns the path and the number of bytes written."

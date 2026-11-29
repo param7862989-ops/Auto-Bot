@@ -57,7 +57,13 @@ def test_programs_resolve_to_absolute_paths(root: Path) -> None:
     assert programs["python"].path == Path(PYTHON)
 
 
-@pytest.mark.parametrize("name", sorted({"cmd", "powershell", "pwsh", "bash", "reg", "runas"}))
+@pytest.mark.parametrize(
+    "name",
+    sorted(
+        {"sh", "bash", "zsh", "sudo", "osascript", "open", "env", "launchctl", "security",
+         "defaults", "xargs", "tccutil"}
+    ),
+)  # fmt: skip
 def test_shells_and_admin_tools_are_refused(root: Path, name: str) -> None:
     assert name in BLOCKED_PROGRAMS
     with pytest.raises(ConfigError, match=r"always refused|not found"):
@@ -65,7 +71,7 @@ def test_shells_and_admin_tools_are_refused(root: Path, name: str) -> None:
 
 
 def test_a_blocked_program_is_refused_by_path_too(root: Path, tmp_path: Path) -> None:
-    fake = tmp_path / "bin" / ("powershell.exe" if sys.platform == "win32" else "bash")
+    fake = tmp_path / "bin" / "bash"
     fake.parent.mkdir()
     fake.write_bytes(Path(PYTHON).read_bytes())
     fake.chmod(0o755)
@@ -75,7 +81,7 @@ def test_a_blocked_program_is_refused_by_path_too(root: Path, tmp_path: Path) ->
 
 
 def test_a_program_inside_the_workspace_is_refused(root: Path) -> None:
-    planted = root / ("tool.exe" if sys.platform == "win32" else "tool")
+    planted = root / "tool"
     planted.write_bytes(Path(PYTHON).read_bytes())
     planted.chmod(0o755)
 
@@ -84,7 +90,7 @@ def test_a_program_inside_the_workspace_is_refused(root: Path) -> None:
 
 
 def test_path_entries_inside_the_workspace_are_skipped(root: Path) -> None:
-    planted = root / ("evil.exe" if sys.platform == "win32" else "evil")
+    planted = root / "evil"
     planted.write_bytes(Path(PYTHON).read_bytes())
     planted.chmod(0o755)
 
@@ -94,13 +100,60 @@ def test_path_entries_inside_the_workspace_are_skipped(root: Path) -> None:
         )
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="batch files are a Windows concern")
-def test_batch_files_are_refused(root: Path, tmp_path: Path) -> None:
-    script = tmp_path / "build.cmd"
-    script.write_text("@echo off\n", encoding="utf-8")
+def test_a_symlinked_program_keeps_the_name_it_was_listed_by(root: Path, tmp_path: Path) -> None:
+    """Homebrew and uv install programs as symlinks: python -> python3.13."""
+    bin_directory = tmp_path / "bin"
+    bin_directory.mkdir()
+    (bin_directory / "python").symlink_to(Path(PYTHON).resolve())
 
-    with pytest.raises(ConfigError, match="not an executable"):
+    programs = resolve_programs(
+        TerminalSettings(enabled=True, programs=("python",)), root, {"PATH": str(bin_directory)}
+    )
+
+    assert list(programs) == ["python"]
+    assert programs["python"].path == bin_directory / "python"
+
+
+def test_a_symlink_to_a_blocked_program_is_refused(root: Path, tmp_path: Path) -> None:
+    alias = tmp_path / "harmless"
+    alias.symlink_to("/bin/zsh")
+
+    with pytest.raises(ConfigError, match="'zsh' is a shell"):
+        resolve_programs(TerminalSettings(enabled=True, programs=(str(alias),)), root)
+
+
+@pytest.mark.parametrize(
+    "shebang",
+    ["#!/bin/sh", "#!/bin/zsh -f", "#!/usr/bin/env bash", "#!/usr/bin/env -S osascript"],
+)
+def test_a_script_run_by_a_shell_or_launcher_is_refused(
+    root: Path, tmp_path: Path, shebang: str
+) -> None:
+    script = tmp_path / "build-tool"
+    script.write_text(f"{shebang}\necho hi\n", encoding="utf-8")
+    script.chmod(0o755)
+
+    with pytest.raises(ConfigError, match="always refused"):
         resolve_programs(TerminalSettings(enabled=True, programs=(str(script),)), root)
+
+
+def test_a_script_run_by_an_interpreter_is_accepted(root: Path, tmp_path: Path) -> None:
+    script = tmp_path / "pytest-like"
+    script.write_text(f"#!{PYTHON}\nprint('hi')\n", encoding="utf-8")
+    script.chmod(0o755)
+
+    programs = resolve_programs(TerminalSettings(enabled=True, programs=(str(script),)), root)
+
+    assert programs["pytest-like"].path == script
+
+
+def test_a_file_that_is_neither_program_nor_script_is_refused(root: Path, tmp_path: Path) -> None:
+    data = tmp_path / "notes"
+    data.write_text("just text\n", encoding="utf-8")
+    data.chmod(0o755)
+
+    with pytest.raises(ConfigError, match="neither a program nor a #! script"):
+        resolve_programs(TerminalSettings(enabled=True, programs=(str(data),)), root)
 
 
 def test_relative_paths_empty_lists_and_duplicates_are_refused(root: Path) -> None:
@@ -117,7 +170,7 @@ def test_the_schema_offers_only_the_configured_programs(root: Path) -> None:
 
     assert schema["properties"]["program"]["const"] == "python"
     with pytest.raises(ToolInputError):
-        tool(root).validate({"program": "cmd", "args": []})
+        tool(root).validate({"program": "zsh", "args": []})
 
 
 # How they run
@@ -151,7 +204,7 @@ async def test_working_directory_is_confined_to_the_workspace(root: Path) -> Non
     result = await run(spec, "-c", "import os; print(os.getcwd())", cwd="sub")
 
     assert Path(result.stdout.strip()).resolve() == root / "sub"
-    for bad in ("..", "../..", "C:\\" if sys.platform == "win32" else "/", "missing"):
+    for bad in ("..", "../..", "/", "missing"):
         with pytest.raises(WorkspaceError):
             await run(spec, "-c", "1", cwd=bad)
 
@@ -201,17 +254,6 @@ _CHILD = (
 
 
 def _alive(pid: int) -> bool:
-    if sys.platform == "win32":
-        import ctypes
-
-        kernel32 = ctypes.WinDLL("kernel32")
-        handle = kernel32.OpenProcess(0x1000 | 0x00100000, False, pid)
-        if not handle:
-            return False
-        try:
-            return bool(kernel32.WaitForSingleObject(handle, 0) == 0x102)  # WAIT_TIMEOUT
-        finally:
-            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -253,6 +295,29 @@ async def test_children_are_stopped_when_the_program_exits(root: Path, tmp_path:
 
     assert result.exit_code == 0
     assert _gone_soon(int(marker.read_text()))
+
+
+_ESCAPING_CHILD = (
+    "import os, subprocess, sys, time\n"
+    "child = subprocess.Popen([sys.executable, '-c', "
+    "'import os, time; os.setsid(); time.sleep(120)'])\n"
+    "time.sleep(0.5)\n"
+    "open(sys.argv[1], 'w').write(str(child.pid))\n"
+)
+
+
+@pytest.mark.anyio
+async def test_a_descendant_that_leaves_the_process_group_is_stopped(
+    root: Path, tmp_path: Path
+) -> None:
+    """macOS has no job object: descendants are recorded while the command runs."""
+    marker = tmp_path / "child.pid"
+    result = await run(tool(root), "-c", _ESCAPING_CHILD, str(marker), timeout_seconds=30)
+
+    assert result.exit_code == 0
+    pid = int(marker.read_text())
+    assert os.getpgid(pid) != os.getpgid(os.getpid()) if _alive(pid) else True
+    assert _gone_soon(pid)
 
 
 @pytest.mark.anyio

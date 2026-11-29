@@ -7,7 +7,6 @@ window this test creates, and the real program lookup (nothing is launched by an
 from __future__ import annotations
 
 import json
-import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -34,7 +33,7 @@ from universal_ai_tools.tools import ToolCallError
 
 @pytest.fixture
 def backend() -> FakeBackend:
-    fake = FakeBackend(windows={1: window(1, "notepad.exe")}, foreground=1, under_point=1)
+    fake = FakeBackend(windows={1: window(1, "com.apple.textedit")}, foreground=1, under_point=1)
     fake.elements = {
         1: [
             element(11, "document", "Text editor", "set_value", readable=True),
@@ -146,7 +145,7 @@ def test_reading_needs_the_same_live_element(backend: FakeBackend, desktop: Desk
     with pytest.raises(ToolCallError, match="no longer exists"):
         desktop.read_text(ReadTextInput(window_id=1, inspection_id=current, element_id="e0"))
     backend.live.clear()
-    backend.windows[1] = window(1, "notepad.exe", pid=5555)
+    backend.windows[1] = window(1, "com.apple.textedit", pid=5555)
     with pytest.raises(ToolCallError, match="closed or changed"):
         desktop.read_text(ReadTextInput(window_id=1, inspection_id=current, element_id="e0"))
 
@@ -198,7 +197,7 @@ def test_waiting_for_a_window_that_appears(
     def appear(seconds: float) -> None:
         clock.now += seconds
         if clock.now >= 102:
-            backend.windows[7] = window(7, "notepad.exe", title="Save As")
+            backend.windows[7] = window(7, "com.apple.textedit", title="Save As")
 
     desktop._sleep = appear
     result = desktop.wait_for(WaitInput(title_contains="save as"))
@@ -208,7 +207,7 @@ def test_waiting_for_a_window_that_appears(
 
 
 def test_waiting_gives_up_after_the_timeout(desktop: Desktop) -> None:
-    result = desktop.wait_for(WaitInput(process="excel.exe", timeout_seconds=3))
+    result = desktop.wait_for(WaitInput(process="com.microsoft.excel", timeout_seconds=3))
     assert result.found is False
     assert result.waited_seconds >= 3
 
@@ -231,36 +230,77 @@ def test_waiting_needs_something_to_wait_for(desktop: Desktop) -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["cmd.exe", "powershell.exe", "python.exe", "mshta.exe", "rundll32.exe",
-             "regedit.exe", "explorer.exe", "claude.exe", "notepad", "..\\x.exe", "a b/c.exe"],
+    "name",
+    ["com.apple.Terminal", "com.googlecode.iterm2", "com.apple.ScriptEditor2",
+     "com.apple.systempreferences", "com.apple.finder", "com.apple.keychainaccess",
+     "com.anthropic.claudefordesktop", "com.microsoft.VSCode", "TextEdit", "../x.app",
+     "a b.c"],
 )  # fmt: skip
-def test_dangerous_or_odd_programs_are_never_launched(name: str) -> None:
+def test_dangerous_or_odd_apps_are_never_launched(name: str) -> None:
     assert launcher.refusal(name.casefold()) is not None
     with pytest.raises(launcher.LaunchRefused):
-        launcher.resolve(name.casefold())
+        launcher.resolve(name)
 
 
-def test_only_trusted_folders_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    windows = tmp_path / "Windows"
-    (windows / "System32").mkdir(parents=True)
-    (windows / "System32" / "notepad.exe").write_bytes(b"MZ")
-    user = tmp_path / "Users" / "me"
-    user.mkdir(parents=True)
-    (user / "evil.exe").write_bytes(b"MZ")
-    monkeypatch.setenv("SYSTEMROOT", str(windows))
-    monkeypatch.setattr(launcher, "_app_paths", lambda name: [user / name])
+def test_an_identifier_no_app_has_is_not_launched() -> None:
+    with pytest.raises(launcher.LaunchRefused, match="no app with the identifier"):
+        launcher.resolve("com.example.no-such-app")
 
-    assert (
-        launcher.resolve("notepad.exe", roots=[windows])
-        == (windows / "System32" / "notepad.exe").resolve()
+
+def _fake_app(folder: Path, name: str, bundle_id: str) -> Path:
+    import plistlib
+
+    app = folder / f"{name}.app"
+    (app / "Contents" / "MacOS").mkdir(parents=True)
+    (app / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleIdentifier": bundle_id, "CFBundleExecutable": name})
     )
-    with pytest.raises(launcher.LaunchRefused, match="not found under"):
-        launcher.resolve("evil.exe", roots=[windows])
-    # An "App Paths" entry naming a different program, even a trusted one, is not used.
-    (windows / "System32" / "other.exe").write_bytes(b"MZ")
-    monkeypatch.setattr(launcher, "_app_paths", lambda name: [windows / "System32" / "other.exe"])
-    with pytest.raises(launcher.LaunchRefused, match="not found under"):
-        launcher.resolve("renamed.exe", roots=[windows])
+    executable = app / "Contents" / "MacOS" / name
+    executable.write_bytes(b"#!/bin/sh\nexit 0\n")
+    executable.chmod(0o755)
+    return app
+
+
+def test_only_trusted_folders_and_signatures_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trusted = (tmp_path / "Applications").resolve()
+    trusted.mkdir()
+    elsewhere = (tmp_path / "Downloads").resolve()
+    elsewhere.mkdir()
+    outside = _fake_app(elsewhere, "Editor", "com.example.editor")
+    monkeypatch.setattr(launcher, "_candidates", lambda bundle_id: [outside])
+    with pytest.raises(launcher.LaunchRefused, match="only outside /Applications"):
+        launcher.resolve("com.example.editor", roots=[trusted])
+
+    # In a trusted folder, but not signed by an Apple-issued certificate: an admin user's
+    # programs can write to /Applications, so the location alone is not enough.
+    unsigned = _fake_app(trusted, "Editor", "com.example.editor")
+    monkeypatch.setattr(launcher, "_candidates", lambda bundle_id: [unsigned])
+    with pytest.raises(launcher.LaunchRefused, match="valid code signature issued by Apple"):
+        launcher.resolve("com.example.editor", roots=[trusted])
+
+    # An app that Launch Services lists for one identifier but whose Info.plist names another.
+    other = _fake_app(trusted, "Other", "com.example.other")
+    monkeypatch.setattr(launcher, "_candidates", lambda bundle_id: [other])
+    with pytest.raises(launcher.LaunchRefused, match="no app with the identifier"):
+        launcher.resolve("com.example.editor", roots=[trusted])
+
+    # A symlink into the trusted folder is not the app itself.
+    link = trusted / "Linked.app"
+    link.symlink_to(outside, target_is_directory=True)
+    monkeypatch.setattr(launcher, "_candidates", lambda bundle_id: [link])
+    with pytest.raises(launcher.LaunchRefused, match="only outside"):
+        launcher.resolve("com.example.editor", roots=[trusted])
+
+
+def test_a_real_apple_app_is_found_and_its_signature_verified() -> None:
+    """Live: TextEdit ships with macOS, signed by Apple, in /System/Applications."""
+    app = launcher.resolve("com.apple.TextEdit")
+
+    assert app == Path("/System/Applications/TextEdit.app")
+    assert launcher.signature_trusted(app) is True
+    assert launcher.bundle_identifier(app) == "com.apple.textedit"
 
 
 def test_launching_returns_the_new_window(
@@ -271,18 +311,18 @@ def test_launching_returns_the_new_window(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     started: list[Path] = []
-    exe = tmp_path / "notepad.exe"
+    exe = tmp_path / "com.apple.textedit"
     monkeypatch.setattr(launcher, "resolve", lambda name: exe)
 
     def start(path: Path) -> None:
         started.append(path)
-        backend.windows[9] = window(9, "notepad.exe", title="Untitled - Notepad")
+        backend.windows[9] = window(9, "com.apple.textedit", title="Untitled")
 
     monkeypatch.setattr(launcher, "start", start)
-    config = with_launchable(service(state, tmp_path), "notepad.exe")
+    config = with_launchable(service(state, tmp_path), "com.apple.textedit")
     desktop = Desktop(backend, config, clock=clock, sleep=clock.sleep)
 
-    result = desktop.launch(LaunchInput(program="Notepad.exe"))
+    result = desktop.launch(LaunchInput(program="com.apple.TextEdit"))
 
     assert started == [exe]
     assert [w.window_id for w in result.windows] == [9]
@@ -294,9 +334,9 @@ def test_only_listed_programs_launch(
 ) -> None:
     started: list[Path] = []
     monkeypatch.setattr(launcher, "start", started.append)
-    desktop = Desktop(backend, with_launchable(service(state, tmp_path), "notepad.exe"))
+    desktop = Desktop(backend, with_launchable(service(state, tmp_path), "com.apple.textedit"))
     with pytest.raises(ToolCallError, match="not in \\[input\\] launchable"):
-        desktop.launch(LaunchInput(program="calc.exe"))
+        desktop.launch(LaunchInput(program="com.apple.calculator"))
     assert started == []
 
 
@@ -306,10 +346,10 @@ def test_nothing_launches_while_input_is_stopped(
     started: list[Path] = []
     monkeypatch.setattr(launcher, "start", started.append)
     monkeypatch.setattr(launcher, "resolve", lambda name: tmp_path / name)
-    desktop = Desktop(backend, with_launchable(service(state, tmp_path), "notepad.exe"))
+    desktop = Desktop(backend, with_launchable(service(state, tmp_path), "com.apple.textedit"))
     desktop.stop.trigger("test")
     with pytest.raises(InputRefused, match="input is stopped"):
-        desktop.launch(LaunchInput(program="notepad.exe"))
+        desktop.launch(LaunchInput(program="com.apple.textedit"))
     assert started == []
 
 
@@ -317,14 +357,14 @@ def test_the_launch_tool_always_asks_and_exists_only_when_listed(
     backend: FakeBackend, state: Path, tmp_path: Path
 ) -> None:
     assert "launch_app" not in [s.name for s in specs(service(state, tmp_path), backend)]
-    config = with_launchable(service(state, tmp_path), "notepad.exe")
+    config = with_launchable(service(state, tmp_path), "com.apple.textedit")
     registered = {s.name: s for s in specs(config, backend)}
     spec = registered["launch_app"]
     assert spec.always_ask is True
     assert spec.grant is None
     assert spec.describe is not None
-    described = spec.describe(spec.validate({"program": "Notepad.EXE"}))
-    assert ("Program", "notepad.exe") in described.details
+    described = spec.describe(spec.validate({"program": "com.apple.TextEdit"}))
+    assert ("Program", "com.apple.textedit") in described.details
 
 
 def _cli(*arguments: str) -> int:
@@ -342,44 +382,11 @@ def test_the_cli_lists_launchable_programs_but_refuses_dangerous_ones(tmp_path: 
     config = tmp_path / "state" / "config.toml"
     config.parent.mkdir()
     config.write_text(f"version = 1\nworkspace = {json.dumps(str(workspace))}\n", encoding="utf-8")
-    assert _cli("config", "--config", str(config), "allow-launch", "notepad.exe") == 0
-    assert read_config_file(config).input.launchable == ("notepad.exe",)
-    assert _cli("config", "--config", str(config), "allow-launch", "cmd.exe") == 2
-    assert read_config_file(config).input.launchable == ("notepad.exe",)
+    assert _cli("config", "--config", str(config), "allow-launch", "com.apple.TextEdit") == 0
+    assert read_config_file(config).input.launchable == ("com.apple.textedit",)
+    assert _cli("config", "--config", str(config), "allow-launch", "com.apple.Terminal") == 2
+    assert _cli("config", "--config", str(config), "allow-launch", "TextEdit") == 2
+    assert read_config_file(config).input.launchable == ("com.apple.textedit",)
 
 
 # Real Windows: lookup and text reading. Nothing is launched.
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="program lookup is Windows only")
-def test_the_real_notepad_is_found_in_a_trusted_folder() -> None:
-    try:
-        path = launcher.resolve("notepad.exe")
-    except launcher.LaunchRefused:
-        pytest.skip("no notepad.exe on this Windows")
-    assert path.name.casefold() == "notepad.exe"
-    assert any(path.is_relative_to(root.resolve()) for root in launcher.trusted_roots())
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="UI Automation is Windows only")
-def test_real_text_is_read_by_name() -> None:
-    from test_desktop_control import _control_window
-    from universal_ai_tools.desktop.win32 import Win32Backend
-
-    handles, _text, _checked, close, _keep = _control_window()
-    if not handles.get("parent"):
-        pytest.skip("cannot create a window here")
-    try:
-        backend = Win32Backend()
-        try:
-            found, _ = backend.inspect_window(handles["parent"], 50)
-        except OSError as exc:
-            pytest.skip(f"UI Automation is not available: {exc}")
-        edit = next(e for e in found if e.control_type == "edit")
-        assert edit.readable is True
-        assert backend.element_text(edit.handle, 100) == "before"
-        check = next(e for e in found if e.name == "UAT check")
-        with pytest.raises(OSError, match="not a table"):
-            backend.element_table(check.handle, 5, 5)
-    finally:
-        close()

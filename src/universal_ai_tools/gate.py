@@ -261,6 +261,9 @@ class Gate:
         started = self._clock()
 
         policy = self.policy_for(spec)
+        if policy == "once_per_session" and self._ask_each_time(spec, validated):
+            # A consequential action in a sensitive app: no session approval covers it.
+            policy = "every_call"
         record["permission"] = "approval_required" if policy is not None else "allowed"
         grant_id = self._grant_for(spec, validated) if policy is not None else None
         if grant_id is not None:
@@ -340,6 +343,17 @@ class Gate:
         raise ToolCallError(
             f"'{spec.name}' result withheld because the audit log cannot be written"
         )
+
+    @staticmethod
+    def _ask_each_time(spec: ToolSpec[Any, Any], validated: BaseModel) -> bool:
+        """Whether this call needs its own approval whatever the policy. Asks if unsure."""
+        if spec.ask_each_time is None:
+            return False
+        try:
+            return bool(spec.ask_each_time(validated))
+        except Exception:
+            logger.exception("checking whether '%s' must be asked failed; asking", spec.name)
+            return True
 
     @staticmethod
     def _grant_for(spec: ToolSpec[Any, Any], validated: BaseModel) -> str | None:

@@ -1,7 +1,7 @@
 """The Claude Code guard: a hook that checks Claude Code's own tools before they run.
 
 The MCP server checks every call that comes to it, but Claude Code's built-in tools (Bash,
-PowerShell, Write, Edit, Read, ...) never reach the server. Claude Code runs this module as a
+Write, Edit, Read, ...) never reach the server. Claude Code runs this module as a
 ``PreToolUse``, ``PostToolUse``, and ``PostToolUseFailure`` hook for every tool (``setup``
 registers it in ``~/.claude/settings.json``), so those tools are checked by code that runs
 outside the model, and recorded in the same audit log as the server's tools.
@@ -13,7 +13,7 @@ Before a tool runs (``PreToolUse``) the guard answers one of three ways:
 
   - what the server protects (``universal_ai_tools.trusted``): Universal AI Tools' own
     code and the Python running it, its config file, state directory, and audit log,
-    Windows' Startup and PowerShell profile folders, and Claude's own settings
+    macOS's LaunchAgents, LaunchDaemons, and login-item folders, and Claude's own settings
     (``~/.claude``, ``~/.claude.json``, Claude Desktop's folder), except Claude Code's
     memory and plan files (``~/.claude/projects/*/memory``, ``~/.claude/plans``);
   - a project's Claude settings (``.claude/settings.json``, ``.claude/settings.local.json``,
@@ -21,21 +21,27 @@ Before a tool runs (``PreToolUse``) the guard answers one of three ways:
     (``disableAllHooks``) or add hooks that run programs;
   - repository metadata (``.git``, ``.hg``, ``.svn``): Git hooks and ``core.hooksPath``
     or ``core.fsmonitor`` run programs on the next Git command;
-  - shell startup files in your home directory (``.bashrc``, ``.profile``, ...) and Git's
-    user configuration (``.gitconfig``, ``.config/git``): Claude Code's Bash tool runs
-    Git Bash, which reads them;
+  - shell startup files in your home directory (``.zshrc``, ``.zprofile``, ``.bashrc``,
+    ...) and Git's user configuration (``.gitconfig``, ``.config/git``): the shells that
+    Claude Code's Bash tool and Terminal start read them;
   - credential directories (``.ssh``, ``.aws``, ...): ``authorized_keys`` grants a login;
   - an existing file with more than one hard link (it may be a protected file under
-    another name), a network or device path, or an alternate data stream.
+    another name).
 
   For reads: Claude Code's own login token (``~/.claude/.credentials.json``).
 * **ask**: Claude Code shows its permission prompt with the guard's reason, even if an allow
-  rule matches or auto mode would otherwise decide. Every Bash and PowerShell command (with
+  rule matches or auto mode would otherwise decide. Every Bash command (with
   ``[guard] commands = "ask"``, the default: a started program runs with your rights and
   nothing here can confine it), and a command that names a protected location even with
   ``commands = "claude"``. Changes to other files in a project's ``.claude`` folder, to
   ``.mcp.json`` and ``.vscode/tasks.json`` (both can start programs), and to credential-
   looking files; reads of credential-looking files and directories.
+  A command that can control the screen, keyboard, or mouse directly (``osascript``,
+  ``screencapture``, ``open``, code using Quartz or "System Events", ...;
+  ``gui_commands.scan``) is always asked, with that said, in either mode, and so is one the
+  guard cannot analyse: macOS gives Claude Code's Bash the Screen Recording and
+  Accessibility permissions of the app it runs in, so such a command would bypass Universal
+  AI Tools' approvals, stop hotkey, and audit.
 * **no answer**: Claude Code's own permission rules and mode decide, as without the guard.
 
 The guard never answers "allow", so it only ever adds checks.
@@ -76,7 +82,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from universal_ai_tools import __version__
+from universal_ai_tools import __version__, gui_commands
 from universal_ai_tools.audit import AuditError, AuditLog
 from universal_ai_tools.policy import (
     METADATA_NAMES,
@@ -107,20 +113,28 @@ CommandPolicy = Literal["ask", "claude"]
 
 CHANGE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 READ_TOOLS = frozenset({"Read", "Glob", "Grep", "NotebookRead", "LS"})
+# PowerShell too: it can be installed on macOS (pwsh), and Claude Code can offer a tool for it.
 COMMAND_TOOLS = frozenset({"Bash", "PowerShell"})
 PATH_KEYS = ("file_path", "notebook_path", "path")
 
-# In the home directory: Git Bash (Claude Code's Bash tool on Windows) reads these at start.
+# In the home directory: zsh (the macOS default), bash, and other shells read these when
+# Claude Code's Bash tool or Terminal starts one; Git reads its configuration.
 HOME_SHELL_FILES = (
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".zlogin",
+    ".zlogout",
     ".bashrc",
     ".bash_profile",
     ".bash_login",
     ".bash_logout",
     ".profile",
-    ".zshrc",
-    ".zprofile",
-    ".zshenv",
     ".inputrc",
+    ".cshrc",
+    ".tcshrc",
+    ".login",
+    ".config/fish",
     ".gitconfig",
     ".config/git",
 )
@@ -265,16 +279,16 @@ class Guard:
         if kind == "read":
             return strictest(check_read(p, cwd, self._credentials) for p in targets(tool_input))
         if kind == "command":
-            return self.check_command(tool_input.get("command"))
+            return self.check_command(tool_input.get("command"), cwd, tool=tool)
         return PASS
 
     def check_change(self, raw: str, cwd: str) -> Verdict:
         resolved = _resolve(raw, cwd)
         if isinstance(resolved, Verdict):
             return resolved
-        path, parts = resolved
+        path, parts, on_disk = resolved
         if is_within(path, self._claude) and _claude_data(path, self._claude):
-            if _is_hard_linked(path):
+            if _is_hard_linked(on_disk):
                 return _deny(f"'{raw}' has more than one hard link.")
             return PASS
         entry = self.trusted.protecting(path, normalize(cwd))
@@ -297,7 +311,7 @@ class Guard:
                     f"'{raw}' is a project's Claude settings, which can switch this guard "
                     "off or add hooks that run programs. Edit it yourself if you mean to."
                 )
-        if _is_hard_linked(path):
+        if _is_hard_linked(on_disk):
             return _deny(
                 f"'{raw}' has more than one hard link, so changing it changes another file too."
             )
@@ -313,9 +327,20 @@ class Guard:
             return _ask(f"'{raw}' looks like a credential or secrets file.")
         return PASS
 
-    def check_command(self, command: object) -> Verdict:
+    def check_command(self, command: object, cwd: str = "", *, tool: str = "Bash") -> Verdict:
         if not isinstance(command, str):
             return _deny("the command is missing or not text.")
+        try:
+            gui = gui_commands.scan(command, cwd, powershell=tool == "PowerShell")
+        except Exception as exc:  # cannot analyse: ask, never pass
+            gui = gui_commands.Scan(uncertain=[f"analysing it failed ({type(exc).__name__})"])
+        gui_note = (
+            " It can control your screen, keyboard, mouse, or apps directly ("
+            + "; ".join(gui.gui[:3])
+            + "), outside Universal AI Tools' approvals, stop hotkey, and audit log."
+            if gui.gui
+            else ""
+        )
         folded = command.casefold()
         named = [marker for marker in COMMAND_MARKERS if marker in folded]
         named += [
@@ -332,7 +357,14 @@ class Guard:
         if self.settings.commands == "ask":
             return _ask(
                 "asks before every command: an approved program runs with your rights and is "
-                "not confined." + mention
+                "not confined." + gui_note + mention
+            )
+        if gui.gui:
+            return _ask("this command controls the Mac directly." + gui_note + mention)
+        if gui.uncertain:
+            return _ask(
+                "cannot tell whether this command controls your screen, keyboard, mouse, or "
+                "apps directly (" + "; ".join(gui.uncertain[:3]) + "), so it asks." + mention
             )
         if named:
             return _ask("this command may touch protected settings or code." + mention)
@@ -370,7 +402,7 @@ def check_read(raw: str, cwd: str, credentials: str) -> Verdict:
     resolved = _resolve(raw, cwd, reading=True)
     if isinstance(resolved, Verdict):
         return PASS
-    path, parts = resolved
+    path, parts, _on_disk = resolved
     if path == credentials:
         return _deny("this is Claude Code's own login token.")
     if any(part in SENSITIVE_DIRECTORY_NAMES for part in parts):
@@ -380,27 +412,21 @@ def check_read(raw: str, cwd: str, credentials: str) -> Verdict:
     return PASS
 
 
-def _resolve(raw: str, cwd: str, *, reading: bool = False) -> tuple[str, list[str]] | Verdict:
-    """The real, normalized path and its lower-cased components, or a refusal."""
+def _resolve(raw: str, cwd: str, *, reading: bool = False) -> tuple[str, list[str], str] | Verdict:
+    """The real path normalized for comparison (case-folded, NFD), its components, and the
+    real path as it is on disk (for ``stat``), or a refusal."""
     if "\x00" in raw:
         return _deny("the path contains a NUL character.")
     path = raw if os.path.isabs(raw) else os.path.join(cwd or os.getcwd(), raw)
     if not os.path.isabs(path):
         return _deny(f"'{raw}' is not an absolute path.")
     try:
-        real = real_path(path)
+        on_disk = os.path.realpath(path)
+        real = real_path(on_disk)
     except (OSError, ValueError):
         return _deny(f"'{raw}' cannot be resolved.")
-    if sys.platform == "win32" and not reading:
-        if real.startswith("\\\\"):
-            return _deny(f"'{raw}' is a network or device path.")
-        if ":" in real[2:]:
-            return _deny(f"'{raw}' names an alternate data stream.")
-    parts = [part.casefold() for part in Path(real).parts[1:]]
-    if sys.platform == "win32":
-        if not reading and any(part != part.rstrip(". ") for part in parts):
-            return _deny(f"'{raw}' has a name ending in a dot or space, which Windows ignores.")
-    return real, parts
+    parts = list(Path(real).parts[1:])
+    return real, parts, on_disk
 
 
 def _claude_data(path: str, claude: str) -> bool:

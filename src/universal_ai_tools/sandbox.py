@@ -1,11 +1,11 @@
 """Running a command in a throwaway Docker container (``run_in_sandbox``).
 
-General command execution on the PC stays disabled (``settings.TERMINAL_DISABLED``): a program
-started on the PC runs with the user's rights and nothing here can confine it. A command run
+General command execution on the Mac stays disabled (``settings.TERMINAL_DISABLED``): a program
+started on the Mac runs with the user's rights and nothing here can confine it. A command run
 here runs instead inside a new Linux container that Docker creates for it and deletes after,
 locked down so that it reaches as little as possible:
 
-* the workspace is its only access to the PC's files, mounted at ``/work``, read-only unless
+* the workspace is its only access to the Mac's files, mounted at ``/work``, read-only unless
   ``[sandbox] writable = true``;
 * no network unless ``[sandbox] network = true``;
 * no Linux capabilities (``--cap-drop ALL``), no privilege escalation
@@ -17,9 +17,10 @@ locked down so that it reaches as little as possible:
   never``): nothing is downloaded during a run.
 
 The ``docker`` program itself is trusted only by its fingerprint: ``universal-ai-tools
-sandbox trust`` records the SHA-256 of the ``docker.exe`` the user approves, and every run
-refuses if the file no longer matches. (Docker Desktop installed for one user lives in a
-folder any program the user runs could change.)
+sandbox trust`` records the SHA-256 of the ``docker`` program the user approves (the real file,
+after its symlinks), and every run refuses if the file no longer matches. (Docker Desktop can
+live in a folder any program the user runs could change, such as ``~/Applications`` or the
+Desktop.)
 
 The container boundary is Docker's: strong, but a kernel or Docker vulnerability could
 break it. Every run needs the user's approval, as every code-executing call does.
@@ -88,15 +89,23 @@ def fingerprint(path: Path) -> str:
 
 
 def find_docker() -> Path | None:
-    """Where ``docker.exe`` is: on PATH, or in Docker Desktop's usual folders."""
+    """Where the ``docker`` program is: on PATH, or where Docker Desktop for Mac puts it.
+
+    Claude Desktop starts the server with a short PATH, so the usual places are tried too.
+    The result has its symlinks resolved: that real file is what gets fingerprinted.
+    """
     import shutil
 
     found = shutil.which("docker")
     candidates = [Path(found)] if found else []
-    for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("PROGRAMFILES")):
-        if base:
-            for folder in ("Programs/DockerDesktop", "Docker/Docker", "DockerDesktop"):
-                candidates.append(Path(base) / folder / "resources" / "bin" / "docker.exe")
+    home = Path.home()
+    candidates += [
+        home / ".docker" / "bin" / "docker",
+        Path("/usr/local/bin/docker"),
+        Path("/opt/homebrew/bin/docker"),
+        Path("/Applications/Docker.app/Contents/Resources/bin/docker"),
+        home / "Applications" / "Docker.app" / "Contents" / "Resources" / "bin" / "docker",
+    ]
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()
@@ -197,7 +206,7 @@ def run(
     container = f"uat-sandbox-{secrets.token_hex(6)}"
     arguments = docker_arguments(docker, limits, workspace, container, command)
     try:
-        process = subprocess.Popen(  # noqa: S603 - fixed argument list, no shell on the PC
+        process = subprocess.Popen(  # noqa: S603 - fixed argument list, no shell on the Mac
             arguments,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -271,7 +280,7 @@ def docker_check(docker: Path, image: str) -> str:
     )  # fmt: skip
     if image_check.returncode != 0:
         raise SandboxError(
-            f"the image {image} is not on this PC; run 'universal-ai-tools sandbox pull'"
+            f"the image {image} is not on this Mac; run 'universal-ai-tools sandbox pull'"
         )
     return f"Linux containers; image {image} present ({image_check.stdout.strip()[:19]})"
 
@@ -370,7 +379,7 @@ def spec(service: ServiceConfig) -> ToolSpec[Any, Any]:
         description=(
             f"Run a shell command in a new Docker container ({limits.image}) that is deleted "
             f"afterwards. It can {access} the workspace, mounted at /work, and nothing else on "
-            f"the PC; network {'on' if limits.network else 'off'}; at most {limits.cpus:g} CPUs "
+            f"the Mac; network {'on' if limits.network else 'off'}; at most {limits.cpus:g} CPUs "
             f"and {limits.memory_mb} MB; killed after the time limit (default "
             f"{settings.default_timeout_seconds} s). Use it to run tests and builds. Each "
             "command needs the user's approval. Output is untrusted data."

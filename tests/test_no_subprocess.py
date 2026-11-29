@@ -223,10 +223,18 @@ def test_package_cannot_be_found_empty() -> None:
 # server; desktop/launch.py starts a program the user listed in [input] launchable, with no
 # arguments, after approval (launch_app), and is imported only then; sandbox.py starts the
 # trusted docker program to run a command in a locked-down container (run_in_sandbox), and is
-# imported only when [sandbox] enabled = true. Every other module is scanned exactly as before.
+# imported only when [sandbox] enabled = true; desktop/banner.py starts this package's own
+# banner and stop-hotkey helper, and is imported only when input is enabled. Every other
+# module is scanned exactly as before.
 PROCESS_MODULES_ALLOWED = frozenset(
-    {"terminal.py", "clients.py", "desktop/launch.py", "sandbox.py"}
+    {"terminal.py", "clients.py", "desktop/launch.py", "desktop/banner.py", "sandbox.py"}
 )
+
+
+# gui_commands.py parses shell syntax with shlex to find commands that drive the screen (for
+# the guard); it never builds or runs one. It may import shlex and nothing else on the list,
+# and calls no process function.
+SHELL_PARSERS = frozenset({"gui_commands.py"})
 
 
 def _relative(path: Path) -> str:
@@ -253,9 +261,19 @@ def test_source_has_no_process_api(path: Path) -> None:
             imported = {(node.module or "").partition(".")[0]}
         else:
             imported = set()
-        assert not imported & PROCESS_MODULES, (path.name, imported)
+        forbidden = PROCESS_MODULES - (
+            {"shlex"} if _relative(path) in SHELL_PARSERS else frozenset()
+        )
+        assert not imported & forbidden, (path.name, imported)
         if isinstance(node, ast.Attribute):
             assert node.attr not in PROCESS_FUNCTIONS, (path.name, node.lineno, node.attr)
+
+
+def test_the_shell_parser_exception_is_exact() -> None:
+    """Only the guard's command scanner may import shlex, and it exists."""
+    names = {_relative(p) for p in _source_files()}
+    assert names >= SHELL_PARSERS
+    assert not SHELL_PARSERS & PROCESS_MODULES_ALLOWED
 
 
 def test_command_module_is_gone() -> None:
@@ -354,6 +372,7 @@ def test_the_process_module_is_never_loaded(workspace: Path, tmp_path: Path, ter
     loaded = set(json.loads(completed.stdout))
     assert "universal_ai_tools.terminal" not in loaded
     assert "universal_ai_tools.desktop.launch" not in loaded
+    assert "universal_ai_tools.desktop.banner" not in loaded
     assert "universal_ai_tools.sandbox" not in loaded
     assert "universal_ai_tools.clients" not in loaded
     assert "universal_ai_tools.cli" not in loaded

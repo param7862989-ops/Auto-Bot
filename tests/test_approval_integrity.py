@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -29,14 +28,16 @@ from service_support import (
 )
 from universal_ai_tools.approval import (
     CLIENT_DIALOG_LIMITS,
+    DEFAULT_DESKTOP_DIALOG_LIMITS,
     ApprovalRequest,
     ApprovalTooLargeError,
+    DesktopDialogChannel,
     DisplayLimits,
     ExactArguments,
     ExactPath,
     ExactText,
     ExactValue,
-    limits_for_screen,
+    desktop_dialog_limits,
     render_approval,
 )
 from universal_ai_tools.audit import read_records
@@ -275,16 +276,14 @@ def test_what_does_not_fit_is_refused_not_cut(limits: DisplayLimits) -> None:
         assert refused.value.lines > limits.max_lines or refused.value.chars > limits.max_chars
 
 
-def test_screen_limits_are_conservative_and_bounded() -> None:
-    small = limits_for_screen(1024, 600, 12)
-    large = limits_for_screen(3840, 2100, 12)
-    tiny = limits_for_screen(200, 100, 12)
+def test_the_mac_dialog_has_fixed_conservative_limits() -> None:
+    limits = desktop_dialog_limits()
 
-    assert (small.width, small.max_lines) <= (large.width, large.max_lines)
-    assert (tiny.width, tiny.max_lines) == (40, 12)
-    assert large.width == 90
-    assert large.max_lines == 60
-    assert limits_for_screen(1920, 1040, 12).max_lines == (1040 - 200) // 18
+    assert limits == DEFAULT_DESKTOP_DIALOG_LIMITS
+    assert limits.width <= 60
+    assert limits.max_lines <= 30
+    assert limits.max_chars == limits.width * limits.max_lines
+    assert DesktopDialogChannel().limits() == limits
 
 
 # Through the server: what the human approves
@@ -556,16 +555,6 @@ async def test_an_oversized_request_is_refused_before_any_question_is_sent(
     with pytest.raises(Exception, match="too large to show in full"):
         await gate.call("write_file", {"path": "docs/q.txt", "content": content}, _Ctx())  # type: ignore[arg-type]
     assert gate._pending == {}
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="the Windows dialog")
-def test_this_screen_gives_usable_desktop_limits() -> None:
-    from universal_ai_tools.approval import desktop_dialog_limits
-
-    limits = desktop_dialog_limits()
-
-    assert 40 <= limits.width <= 90
-    assert 12 <= limits.max_lines <= 60
 
 
 def test_trailing_spaces_and_leading_marks_are_visible() -> None:

@@ -111,7 +111,7 @@ def test_bad_commands_are_refused(command: str, message: str) -> None:
 
 
 def test_docker_is_trusted_only_by_its_fingerprint(tmp_path: Path) -> None:
-    docker = tmp_path / "docker.exe"
+    docker = tmp_path / "docker"
     docker.write_bytes(b"original")
     digest = sandbox.fingerprint(docker)
     assert sandbox.verified_docker(str(docker), digest) == docker
@@ -121,7 +121,7 @@ def test_docker_is_trusted_only_by_its_fingerprint(tmp_path: Path) -> None:
     with pytest.raises(SandboxError, match="sandbox trust"):
         sandbox.verified_docker("", "")
     with pytest.raises(SandboxError, match="missing"):
-        sandbox.verified_docker(str(tmp_path / "gone.exe"), digest)
+        sandbox.verified_docker(str(tmp_path / "gone"), digest)
 
 
 # Running, with the docker process replaced.
@@ -208,7 +208,7 @@ def sandbox_config(state: Path, workspace: Path, docker: Path, **changes: Any) -
 
 @pytest.fixture
 def docker(tmp_path: Path) -> Path:
-    path = tmp_path / "docker.exe"
+    path = tmp_path / "docker"
     path.write_bytes(b"trusted docker")
     return path
 

@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -34,6 +35,7 @@ from universal_ai_tools.settings import (
     render_config,
 )
 
+BUNDLE_IDENTIFIER = re.compile(r"[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+")
 CAPABILITIES = ("filesystem-write", "screen", "input", "grants", "sandbox")
 # Can be turned off (an older config may have it on), never on: see settings.TERMINAL_DISABLED.
 DISABLE_ONLY = ("terminal",)
@@ -106,17 +108,21 @@ def _parser() -> argparse.ArgumentParser:
         action.set_defaults(handler=_config_toggle, enable=verb == "enable")
     allow = actions.add_parser(
         "allow-input",
-        help="limit mouse and keyboard input to these programs (e.g. notepad.exe)",
+        help="limit mouse and keyboard input to these apps (e.g. com.apple.TextEdit)",
     )
-    allow.add_argument("programs", nargs="*", help="executable file names, e.g. notepad.exe")
+    allow.add_argument(
+        "programs", nargs="*", help="app bundle identifiers, e.g. com.apple.TextEdit"
+    )
     allow.add_argument(
         "--clear", action="store_true", help="remove the limit (every unprotected program)"
     )
     allow.set_defaults(handler=_config_allow_input, field="allowed_processes")
     launch = actions.add_parser(
-        "allow-launch", help="programs launch_app may start (e.g. notepad.exe)"
+        "allow-launch", help="apps launch_app may open (e.g. com.apple.TextEdit)"
     )
-    launch.add_argument("programs", nargs="*", help="executable file names, e.g. notepad.exe")
+    launch.add_argument(
+        "programs", nargs="*", help="app bundle identifiers, e.g. com.apple.TextEdit"
+    )
     launch.add_argument("--clear", action="store_true", help="remove every program")
     launch.set_defaults(handler=_config_allow_input, field="launchable")
 
@@ -157,8 +163,8 @@ def _parser() -> argparse.ArgumentParser:
     sandbox = commands.add_parser("sandbox", help="the Docker sandbox for commands")
     sandbox.add_argument("--config", type=Path, default=None)
     sandbox_actions = sandbox.add_subparsers(dest="action", required=True)
-    trust = sandbox_actions.add_parser("trust", help="trust this docker.exe by its fingerprint")
-    trust.add_argument("--docker", type=Path, default=None, help="path to docker.exe")
+    trust = sandbox_actions.add_parser("trust", help="trust this docker by its fingerprint")
+    trust.add_argument("--docker", type=Path, default=None, help="path to the docker program")
     trust.add_argument("--yes", action="store_true", help="apply without asking")
     trust.set_defaults(handler=_sandbox_trust)
     sandbox_actions.add_parser(
@@ -167,6 +173,15 @@ def _parser() -> argparse.ArgumentParser:
     sandbox_actions.add_parser("status", help="check Docker and the image").set_defaults(
         handler=_sandbox_status
     )
+
+    permissions = commands.add_parser(
+        "permissions",
+        help="show and ask for the macOS permissions the screen and input tools need",
+    )
+    permissions.add_argument(
+        "--no-prompt", action="store_true", help="only show them; do not ask macOS to prompt"
+    )
+    permissions.set_defaults(handler=_permissions)
 
     grants = commands.add_parser("grants", help="time-limited input permissions")
     grants.add_argument("--config", type=Path, default=None)
@@ -356,8 +371,8 @@ def _setup(options: argparse.Namespace) -> int:
                         backup = clients.apply_desktop(plan)
                         print(f"  written{f'; backup: {backup}' if backup else ''}")
                         print(
-                            "  Quit Claude Desktop completely (tray icon > Quit) and start it "
-                            "again."
+                            "  Quit Claude Desktop completely (Claude > Quit Claude, or "
+                            "Cmd+Q) and open it again."
                         )
 
     # 4. Claude Code.
@@ -455,7 +470,7 @@ def _setup_guard(config_path: Path, runtime: Path | None, options: argparse.Name
     settings = clients.claude_user_settings_path()
     print(f"\n  The Claude Code guard (hooks in {settings})")
     print(
-        "  Claude Code's own tools (Bash, PowerShell, Write, Edit, Read) do not go through the "
+        "  Claude Code's own tools (Bash, Write, Edit, Read) do not go through the "
         "server. The guard is a hook that checks each call before it runs: it refuses changes "
         "to protected locations and makes Claude Code ask you before every command."
     )
@@ -612,7 +627,7 @@ def _sandbox_trust(options: argparse.Namespace) -> int:
     config = read_config_file(path)
     docker = options.docker.expanduser().resolve() if options.docker else sandbox.find_docker()
     if docker is None or not docker.is_file():
-        print("error: docker.exe was not found; pass --docker <path>", file=sys.stderr)
+        print("error: docker was not found; pass --docker <path>", file=sys.stderr)
         return 2
     digest = sandbox.fingerprint(docker)
     print(f"docker program: {docker}")
@@ -683,6 +698,38 @@ def _grants_revoke(options: argparse.Namespace) -> int:
     )
     print("every input grant is revoked; input asks before each action again")
     return 0
+
+
+def _permissions(options: argparse.Namespace) -> int:
+    """Run in the app Claude runs in (Terminal, VS Code): macOS grants that app, not this."""
+    from universal_ai_tools.desktop import macos
+
+    bundle = macos.host_app()
+    who = macos.app_name(bundle)
+    print(f"macOS permissions for {who}{f' ({bundle})' if bundle else ''}:")
+    if not options.no_prompt:
+        macos.request_permissions()
+    missing = []
+    for permission, allowed in (
+        (macos.SCREEN_RECORDING, macos.screen_recording_allowed()),
+        (macos.ACCESSIBILITY, macos.accessibility_allowed()),
+    ):
+        print(f"  {'ok     ' if allowed else 'MISSING'} {permission}")
+        if not allowed:
+            missing.append(permission)
+    if not missing:
+        print(f"Both are allowed. Claude started from {who} can use the screen and input tools.")
+        return 0
+    print()
+    print(macos.permission_missing(missing[0], bundle))
+    if len(missing) > 1:
+        print(macos.permission_missing(missing[1], bundle))
+    if not options.no_prompt:
+        print(
+            "macOS shows its own prompt the first time an app asks; if none appeared, the app "
+            "was asked before: use System Settings as above."
+        )
+    return 1
 
 
 def _input_stop(options: argparse.Namespace) -> int:
@@ -762,7 +809,7 @@ def _check_planned_workspace(workspace: Path, config: ConfigFile, config_path: P
 
     resolved = workspace.resolve()
     if not resolved.is_absolute() or resolved == Path(resolved.anchor):
-        raise ConfigError(f"the workspace must not be a drive root: '{resolved}'")
+        raise ConfigError(f"the workspace must not be the disk root: '{resolved}'")
     if Path.home().resolve().is_relative_to(resolved):
         raise ConfigError(
             f"the workspace must not be the home directory or one of its parents: '{resolved}'"
@@ -857,9 +904,12 @@ def _config_allow_input(options: argparse.Namespace) -> int:
     names = []
     for program in programs:
         name = program.strip().casefold()
-        if not name.endswith(".exe") or any(c in name for c in '\\/:*?"<>|') or len(name) > 260:
-            print(f"error: '{program}' is not an executable file name such as notepad.exe",
-                  file=sys.stderr)  # fmt: skip
+        if not BUNDLE_IDENTIFIER.fullmatch(name):
+            print(
+                f"error: '{program}' is not an app bundle identifier such as "
+                "com.apple.TextEdit (see list_windows, or: osascript -e 'id of app \"TextEdit\"')",
+                file=sys.stderr,
+            )
             return 2
         if options.field == "launchable":
             from universal_ai_tools.desktop.launch import refusal
@@ -887,8 +937,9 @@ def _rewrite(path: Path, config: ConfigFile, options: argparse.Namespace) -> int
     _show_diff(before, text, str(path))
     _write_with_backup(path, text)
     print(
-        f"written (previous version: {path.name}.bak). Restart Claude Desktop and reconnect "
-        "the server in Claude Code (/mcp) for the change to take effect."
+        f"written (previous version: {path.name}.bak). It takes effect in a new Claude Code "
+        "session, or after /mcp > universal-ai-tools > Reconnect (Claude Desktop, if you use "
+        "it: quit and reopen it)."
     )
     return 0
 
@@ -973,7 +1024,7 @@ def _doctor(options: argparse.Namespace) -> int:
         check_privileges(service)
         return ""
 
-    report.check("not running as administrator", privileges)
+    report.check("not running as root", privileges)
 
     def audit() -> str:
         from universal_ai_tools.audit import AuditLog
@@ -993,7 +1044,7 @@ def _doctor(options: argparse.Namespace) -> int:
         if channel == "desktop_dialog" and not dialog:
             raise RuntimeError("channel is desktop_dialog but no desktop dialog can be shown")
         return (
-            f"channel={channel}; Windows dialog {'available' if dialog else 'unavailable'}; "
+            f"channel={channel}; Mac dialog {'available' if dialog else 'unavailable'}; "
             "the client's own dialog is used when it supports MCP elicitation"
         )
 
@@ -1042,7 +1093,10 @@ def _doctor(options: argparse.Namespace) -> int:
             raise _Warn("Claude Desktop not found")
         registered = clients.desktop_entry(found)
         if registered is None:
-            raise _Warn(f"not registered in {found}; run setup")
+            raise _Warn(
+                f"not registered in {found} (fine if you use only Claude Code; to add it: "
+                "universal-ai-tools setup --clients desktop)"
+            )
         problem = clients.registration_problem(registered)
         if problem:
             raise RuntimeError(f"the registration in {found} {problem}; run setup")
@@ -1084,7 +1138,7 @@ def _doctor(options: argparse.Namespace) -> int:
         handlers = clients.installed_guard(clients.claude_user_settings_path())
         if not handlers:
             raise _Warn(
-                "not installed: Claude Code's own Bash, PowerShell, Write, and Edit tools are "
+                "not installed: Claude Code's own Bash, Write, and Edit tools are "
                 f"checked only by Claude Code's own permissions; run: {APP_NAME} setup"
             )
         runtime = _installed_runtime()

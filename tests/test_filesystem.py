@@ -7,15 +7,17 @@ reads real user files.
 from __future__ import annotations
 
 import errno
+import fcntl
 import os
 import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from support import link_directory, link_file, short_name, write
+from support import link_directory, link_file, write
 from universal_ai_tools import workspace as workspace_module
 from universal_ai_tools.config import ENV_WORKSPACE, load_config
 from universal_ai_tools.filesystem import (
@@ -192,7 +194,7 @@ def test_list_reports_directory_link_without_following(
     assert [(e.path, e.type) for e in result.entries] == [("escape", "symlink")]
     with pytest.raises(WorkspaceError) as excinfo:
         list_files(workspace, "escape")
-    assert "refusing to follow symlink or junction: 'escape'" in refusal(excinfo, tmp_path=tmp_path)
+    assert "refusing to follow symlink: 'escape'" in refusal(excinfo, tmp_path=tmp_path)
 
 
 def test_list_reports_file_symlink(workspace: Workspace, root: Path, outside: Path) -> None:
@@ -419,9 +421,7 @@ def test_read_file_symlink_inside_workspace_is_refused(workspace: Workspace, roo
     write(root / "real.txt", "inside")
     link_file(root / "alias.txt", root / "real.txt")
 
-    with pytest.raises(
-        WorkspaceError, match=re.escape("refusing to follow symlink or junction: 'alias.txt'")
-    ):
+    with pytest.raises(WorkspaceError, match=re.escape("refusing to follow symlink: 'alias.txt'")):
         read_file(workspace, "alias.txt")
 
 
@@ -444,16 +444,14 @@ def test_read_through_directory_link_outside_is_refused(
     with pytest.raises(WorkspaceError) as excinfo:
         read_file(workspace, "escape/secret.txt")
 
-    assert refusal(excinfo, tmp_path=tmp_path) == (
-        "refusing to follow symlink or junction: 'escape'"
-    )
+    assert refusal(excinfo, tmp_path=tmp_path) == ("refusing to follow symlink: 'escape'")
 
 
 def test_read_through_directory_link_inside_is_refused(workspace: Workspace, root: Path) -> None:
     write(root / "real" / "a.txt", "a")
     link_directory(root / "alias", root / "real")
 
-    with pytest.raises(WorkspaceError, match="refusing to follow symlink or junction: 'alias'"):
+    with pytest.raises(WorkspaceError, match="refusing to follow symlink: 'alias'"):
         read_file(workspace, "alias/a.txt")
 
 
@@ -566,26 +564,22 @@ def test_opened_file_outside_workspace_is_refused(
     assert refusal(excinfo, tmp_path=tmp_path) == "path resolves outside the workspace: 'a.txt'"
 
 
-UNVERIFIABLE_LOCATION = (
-    "cannot verify the location of an open file or directory, because its path cannot be "
-    "read from /proc/self/fd; refusing access"
-)
+UNVERIFIABLE_LOCATION = "cannot verify the location of an open file or directory; refusing access"
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux reads real paths from /proc")
-def test_unreadable_proc_refuses_instead_of_skipping_checks(
+def test_an_unreadable_real_path_refuses_instead_of_skipping_checks(
     workspace: Workspace, root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Without /proc the real-path checks cannot run, so nothing is served."""
+    """Without the real path the checks cannot run, so nothing is served."""
     write(root / "sub" / "a.txt", "inside")
-    real_readlink = os.readlink
+    real_fcntl = fcntl.fcntl
 
-    def no_proc(path: str, *, dir_fd: int | None = None) -> str:
-        if path.startswith("/proc/"):
-            raise FileNotFoundError(errno.ENOENT, "No such file or directory", path)
-        return real_readlink(path, dir_fd=dir_fd)
+    def no_path(fd: int, command: int, argument: Any = 0) -> Any:
+        if command == fcntl.F_GETPATH:
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        return real_fcntl(fd, command, argument)
 
-    monkeypatch.setattr(os, "readlink", no_proc)
+    monkeypatch.setattr(fcntl, "fcntl", no_path)
 
     with pytest.raises(WorkspaceError) as excinfo:
         read_file(workspace, "sub/a.txt")
@@ -595,7 +589,6 @@ def test_unreadable_proc_refuses_instead_of_skipping_checks(
     assert refusal(excinfo, tmp_path=tmp_path) == UNVERIFIABLE_LOCATION
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux reads real paths from /proc")
 def test_real_path_too_long_to_report_is_refused(
     workspace: Workspace, root: Path, tmp_path: Path
 ) -> None:
@@ -604,15 +597,26 @@ def test_real_path_too_long_to_report_is_refused(
     A process that can rename directories can push any file past this limit, so the limit
     must never switch the real-path checks off.
     """
-    file_name = "f" * 200 + ".txt"
-    folder_length = workspace_module.MAX_PATH_CHARS - 1 - len(file_name)
-    parts = ["d" * 200] * ((folder_length + 1) // 201)
-    parts.append("e" * (folder_length - len("/".join(parts)) - 1))
+    # macOS reports paths of at most MAXPATHLEN (1024) bytes. The directory stays just
+    # under that, so it can be listed; the file inside it goes over.
+    maxpathlen = 1024
+    base = len(os.fsencode(root))
+    parts: list[str] = []
+    while base + len("/".join(parts)) + 1 + 200 < maxpathlen - 40:
+        parts.append("d" * 200)
+    room = maxpathlen - 2 - base - len("/".join(parts)) - 1
+    parts.append("e" * min(room, 255))
     folder = "/".join(parts)
-    (root / folder).mkdir(parents=True)
-    directory = os.open(root / folder, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    file_name = "f" * 200 + ".txt"
+    # The absolute paths are too long to pass to mkdir() or open(), so go one directory at a
+    # time, through descriptors.
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        # The file's absolute path is too long to pass to open(), so go through its directory.
+        for part in parts:
+            os.mkdir(part, dir_fd=directory)
+            inner = os.open(part, os.O_RDONLY | os.O_DIRECTORY, dir_fd=directory)
+            os.close(directory)
+            directory = inner
         fd = os.open(file_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
         os.write(fd, b"inside")
         os.close(fd)
@@ -620,20 +624,14 @@ def test_real_path_too_long_to_report_is_refused(
         os.close(directory)
     relative = f"{folder}/{file_name}"
     assert len(relative) <= workspace_module.MAX_PATH_CHARS
-    assert len(os.fsencode(root / relative)) >= 4096, "longer than Linux reports from /proc"
+    assert len(os.fsencode(root)) + 1 + len(folder) < maxpathlen
+    assert len(os.fsencode(root)) + 1 + len(relative) > maxpathlen
 
     # The directory's own path can still be reported, so only the file is refused.
     assert [entry.path for entry in list_files(workspace, folder).entries] == [relative]
     with pytest.raises(WorkspaceError) as excinfo:
         read_file(workspace, relative)
     assert refusal(excinfo, tmp_path=tmp_path) == UNVERIFIABLE_LOCATION
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows path rules")
-@pytest.mark.parametrize("path", ["NUL", "con.txt", "sub/COM1", "a.txt:stream", "a.txt.", "a.txt "])
-def test_windows_reserved_names_are_refused(workspace: Workspace, path: str) -> None:
-    with pytest.raises(WorkspaceError, match="path component is not allowed on Windows"):
-        read_file(workspace, path)
 
 
 # search_files
@@ -1203,35 +1201,6 @@ def test_write_cleanup_never_removes_a_file_that_replaced_ours(
     assert (root / "new.txt").read_bytes() == b"someone else's file"
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows share modes")
-def test_write_new_file_is_locked_while_being_written(
-    workspace: Workspace, root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    refused: list[str] = []
-    attempts: list[tuple[str, Callable[[], object]]] = [
-        ("rename", lambda: os.rename(root / "new.txt", root / "moved.txt")),
-        ("delete", lambda: os.unlink(root / "new.txt")),
-        ("open", lambda: (root / "new.txt").read_bytes()),
-    ]
-
-    def tamper_then_fail(fd: int, data: bytes) -> None:
-        os.write(fd, data[:2])
-        for name, attempt in attempts:
-            try:
-                attempt()
-            except PermissionError:
-                refused.append(name)
-        raise OSError(errno.EIO, "I/O error")
-
-    monkeypatch.setattr(workspace_module, "_write_all", tamper_then_fail)
-
-    with pytest.raises(WorkspaceError, match="the new file was removed"):
-        write_file(workspace, "new.txt", "data")
-
-    assert refused == ["rename", "delete", "open"]
-    assert os.listdir(root) == []
-
-
 @pytest.mark.parametrize("swap_to", ["outside", "other", ".git"])
 def test_write_parent_swapped_for_link_after_checks_is_refused(
     workspace: Workspace,
@@ -1377,19 +1346,6 @@ def test_write_requires_a_file_name(workspace: Workspace, root: Path, path: str)
     assert os.listdir(root) == ["sub"]
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows path rules")
-@pytest.mark.parametrize("path", ["NUL", "con.txt", "sub/COM1", "a.txt:stream", "a.txt.", "a.txt "])
-def test_write_windows_reserved_names_are_refused(
-    workspace: Workspace, root: Path, path: str
-) -> None:
-    (root / "sub").mkdir()
-
-    with pytest.raises(WorkspaceError, match="path component is not allowed on Windows"):
-        write_file(workspace, path, "x")
-
-    assert os.listdir(root) == ["sub"]
-
-
 @pytest.mark.parametrize(
     ("path", "missing"),
     [("missing/new.txt", "missing"), ("a/b/new.txt", "a/b"), ("a/b/c/new.txt", "a/b/c")],
@@ -1424,9 +1380,7 @@ def test_write_through_directory_link_outside_is_refused(
     with pytest.raises(WorkspaceError) as excinfo:
         write_file(workspace, "escape/new.txt", "x")
 
-    assert refusal(excinfo, tmp_path=tmp_path) == (
-        "refusing to follow symlink or junction: 'escape'"
-    )
+    assert refusal(excinfo, tmp_path=tmp_path) == ("refusing to follow symlink: 'escape'")
     assert sorted(os.listdir(outside)) == ["secret.txt"]
 
 
@@ -1440,9 +1394,7 @@ def test_write_through_nested_directory_link_is_refused(
     with pytest.raises(WorkspaceError) as excinfo:
         write_file(workspace, "a/alias/new.txt", "x")
 
-    assert refusal(excinfo, tmp_path=tmp_path) == (
-        "refusing to follow symlink or junction: 'a/alias'"
-    )
+    assert refusal(excinfo, tmp_path=tmp_path) == ("refusing to follow symlink: 'a/alias'")
     assert os.listdir(root / "real") == []
 
 
@@ -1537,28 +1489,6 @@ def test_write_file_named_like_excluded_directory_is_refused(
         write_file(workspace, path, "gitdir: ../elsewhere\n")
 
     assert not (root / path).exists()
-
-
-@pytest.mark.parametrize(
-    ("directory", "message"),
-    [
-        (".git", "access to repository metadata is not allowed"),
-        (".ssh", "access to sensitive directories is not allowed"),
-        ("node_modules", "writing to excluded directories is not allowed"),
-    ],
-)
-def test_write_through_short_name_alias_is_refused(
-    workspace: Workspace, root: Path, directory: str, message: str
-) -> None:
-    (root / directory).mkdir()
-    alias = short_name(root / directory)
-
-    with pytest.raises(WorkspaceError) as excinfo:
-        write_file(workspace, f"{alias}/new.txt", "x")
-
-    # Refused by the parent's real-path check, before anything is created.
-    assert str(excinfo.value) == f"{message}: '{alias}/new.txt'"
-    assert os.listdir(root / directory) == []
 
 
 # write_file: content validation

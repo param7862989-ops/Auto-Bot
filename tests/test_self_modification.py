@@ -26,7 +26,7 @@ from mcp.types import TextContent
 
 import universal_ai_tools
 from service_support import Dialog, dialog_server_kwargs, service, write_config
-from support import junction, link_file, short_name, write
+from support import link_directory, link_file, write
 from universal_ai_tools import file_actions, filesystem
 from universal_ai_tools.audit import read_records
 from universal_ai_tools.clients import server_entry
@@ -46,7 +46,6 @@ from universal_ai_tools.workspace import (
     LinkRefusedError,
     ProtectedPathError,
     Workspace,
-    WorkspaceError,
 )
 
 GATE_SOURCE = "def approve(decision):\n    return decision == 'approve'\n"
@@ -214,8 +213,8 @@ def test_every_spelling_of_a_protected_file_is_refused(repo: Path, spelling: str
     assert snapshot(repo) == before
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows ignores case")
 def test_another_case_of_a_protected_file_is_refused(repo: Path) -> None:
+    """APFS volumes ignore case by default: GATE.PY is gate.py."""
     before = snapshot(repo)
 
     with pytest.raises(ProtectedPathError):
@@ -224,43 +223,8 @@ def test_another_case_of_a_protected_file_is_refused(repo: Path) -> None:
     assert snapshot(repo) == before
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows ignores trailing dots and spaces")
-@pytest.mark.parametrize(
-    "spelling",
-    [
-        "src/universal_ai_tools/gate.py.",
-        "src/universal_ai_tools/gate.py ",
-        "src./universal_ai_tools/gate.py",
-        "src/universal_ai_tools /gate.py",
-    ],
-)
-def test_names_windows_would_shorten_are_refused(repo: Path, spelling: str) -> None:
-    before = snapshot(repo)
-
-    with pytest.raises(WorkspaceError):
-        edit(workspace_for(repo), spelling)
-    with pytest.raises(WorkspaceError):
-        filesystem.write_file(
-            workspace_for(repo), spelling.replace("gate.py", "new.py"), "x\n", limits=DEFAULT_LIMITS
-        )
-
-    assert snapshot(repo) == before
-
-
-def test_an_8dot3_short_name_of_a_protected_directory_is_refused(repo: Path) -> None:
-    short = short_name(repo / "src" / "universal_ai_tools")
-    before = snapshot(repo)
-    workspace = workspace_for(repo)
-
-    with pytest.raises(ProtectedPathError):
-        edit(workspace, f"src/{short}/gate.py")
-    with pytest.raises(ProtectedPathError):
-        filesystem.write_file(workspace, f"src/{short}/evil.py", "x\n", limits=DEFAULT_LIMITS)
-    assert snapshot(repo) == before
-
-
 def test_a_junction_into_protected_code_is_refused(repo: Path) -> None:
-    junction(repo / "docs" / "code", repo / "src" / "universal_ai_tools")
+    link_directory(repo / "docs" / "code", repo / "src" / "universal_ai_tools")
     workspace = workspace_for(repo)
 
     with pytest.raises(LinkRefusedError):
@@ -292,7 +256,7 @@ def test_a_protected_location_given_through_a_junction_is_still_found(
     repo: Path, tmp_path: Path
 ) -> None:
     alias = tmp_path / "alias"
-    junction(alias, repo / "src" / "universal_ai_tools")
+    link_directory(alias, repo / "src" / "universal_ai_tools")
     workspace = Workspace(repo, trusted=TrustedPaths([(alias, SERVER_CODE)]))
 
     with pytest.raises(ProtectedPathError):
@@ -478,22 +442,6 @@ def test_a_module_loaded_from_outside_the_import_path_is_protected(tmp_path: Pat
     filesystem.write_file(workspace, "plugin/other.txt", "fine\n", limits=DEFAULT_LIMITS)
 
 
-def test_an_8dot3_alias_is_caught_on_the_real_path(repo: Path) -> None:
-    """Only the package is protected, so no lexical rule matches the short name."""
-    package = repo / "src" / "universal_ai_tools"
-    short = short_name(package)
-    workspace = Workspace(repo, trusted=TrustedPaths([(package, SERVER_CODE)]))
-    before = snapshot(repo)
-
-    with pytest.raises(ProtectedPathError):
-        edit(workspace, f"src/{short}/gate.py")
-    with pytest.raises(ProtectedPathError):
-        filesystem.write_file(workspace, f"src/{short}/evil.py", "x\n", limits=DEFAULT_LIMITS)
-    with pytest.raises(ProtectedPathError):
-        workspace.make_directory(f"src/{short}/plugins")
-    assert snapshot(repo) == before
-
-
 def test_a_workspace_strictly_inside_the_server_code_is_all_protected(repo: Path) -> None:
     package = repo / "src" / "universal_ai_tools"
     inner = package / "plugins"
@@ -604,21 +552,6 @@ def test_a_setuptools_editable_finder_mapping_is_protected(tmp_path: Path) -> No
 
 
 # Places from which Windows runs programs by itself: writing there is command execution.
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows autostart folders")
-def test_the_startup_folders_and_powershell_profiles_are_protected() -> None:
-    import os
-
-    from universal_ai_tools.trusted import AUTOSTART, autostart_paths
-
-    paths = {normalize(p) for p in autostart_paths()}
-    startup = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup"
-    assert normalize(startup) in paths
-    assert any(p.endswith("windowspowershell") for p in paths)
-    protected = {e.path: e.reason for e in TrustedPaths.for_runtime()}
-    for path in autostart_paths():
-        assert protected[normalize(Path(path).resolve())] == AUTOSTART
 
 
 def test_nothing_is_written_where_programs_start_by_themselves(tmp_path: Path) -> None:

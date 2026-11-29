@@ -4,10 +4,8 @@ Both registrations launch the same Python and module with one environment variab
 ``UNIVERSAL_AI_TOOLS_CONFIG``, so both clients share one configuration (see
 ``settings.py``).
 
-* **Claude Desktop** reads ``claude_desktop_config.json``. With the Microsoft Store (MSIX)
-  build that file lives in the app's package folder,
-  ``%LOCALAPPDATA%\\Packages\\Claude_<id>\\LocalCache\\Roaming\\Claude``; with the classic
-  installer, in ``%APPDATA%\\Claude``. A change is planned as a full before-and-after text,
+* **Claude Desktop** reads ``~/Library/Application Support/Claude/claude_desktop_config.json``.
+  A change is planned as a full before-and-after text,
   every other key is kept exactly, the old file is copied to ``*.bak-<time>`` first, and the
   new file is written atomically. Invalid JSON is never overwritten.
 * **Claude Code** is changed only through its own CLI (``claude mcp add-json --scope user``).
@@ -57,39 +55,16 @@ def server_entry(config_path: Path, python: str | None = None) -> dict[str, Any]
 # Claude Desktop
 
 
-def desktop_config_candidates(environ: dict[str, str] | None = None) -> list[Path]:
-    environ = dict(os.environ) if environ is None else environ
-    found: list[Path] = []
-    local = environ.get("LOCALAPPDATA")
-    if local:
-        packages = Path(local) / "Packages"
-        try:
-            for package in sorted(packages.glob("Claude_*")):
-                found.append(package / "LocalCache" / "Roaming" / "Claude" / DESKTOP_CONFIG_NAME)
-        except OSError:
-            pass
-    appdata = environ.get("APPDATA")
-    if appdata:
-        found.append(Path(appdata) / "Claude" / DESKTOP_CONFIG_NAME)
-    if sys.platform == "darwin":
-        found.append(
-            Path.home() / "Library" / "Application Support" / "Claude" / DESKTOP_CONFIG_NAME
-        )
-    return found
+def desktop_config_candidates(home: Path | None = None) -> list[Path]:
+    home = home or Path.home()
+    return [home / "Library" / "Application Support" / "Claude" / DESKTOP_CONFIG_NAME]
 
 
-def desktop_config_path(environ: dict[str, str] | None = None) -> Path | None:
-    """The file Claude Desktop reads: the Store build's if it is installed, else the classic one.
-
-    None if Claude Desktop does not seem to be installed (no settings folder).
-    """
-    candidates = desktop_config_candidates(environ)
-    for candidate in candidates:
+def desktop_config_path(home: Path | None = None) -> Path | None:
+    """The file Claude Desktop reads. None if Claude Desktop does not seem to be installed
+    (its settings folder does not exist)."""
+    for candidate in desktop_config_candidates(home):
         if candidate.parent.is_dir():
-            return candidate
-    for candidate in candidates:
-        # MSIX package installed but never started: the folder will exist after first launch.
-        if candidate.parent.parent.parent.is_dir() and "Packages" in candidate.parts:
             return candidate
     return None
 
@@ -313,17 +288,12 @@ def runtime_directory(home: Path | None = None) -> Path:
 
 
 def runtime_python(directory: Path) -> Path:
-    if sys.platform == "win32":
-        return directory / "Scripts" / "python.exe"
     return directory / "bin" / "python"
 
 
 def runtime_package(directory: Path) -> Path | None:
     """The ``universal_ai_tools`` directory installed in a runtime, or None."""
-    patterns = (
-        "Lib/site-packages/universal_ai_tools",
-        "lib/python*/site-packages/universal_ai_tools",
-    )
+    patterns = ("lib/python*/site-packages/universal_ai_tools",)
     for pattern in patterns:
         for found in sorted(directory.glob(pattern)):
             if found.is_dir():
@@ -619,8 +589,6 @@ def run_claude(command: list[str], cwd: Path | None = None) -> tuple[int, str]:
 
 def display(command: list[str]) -> str:
     """A command line as the user would type it."""
-    if sys.platform == "win32":
-        return subprocess.list2cmdline(command)
     import shlex
 
     return shlex.join(command)

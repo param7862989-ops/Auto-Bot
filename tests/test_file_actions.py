@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 
 import pytest
 
-from support import link_directory, link_file, short_name, write
+from support import link_directory, link_file, write
 from universal_ai_tools.file_actions import (
     CreateDirectoryInput,
     EditFileInput,
@@ -128,67 +127,16 @@ def test_edit_refuses_symlinks(ws: Workspace, root: Path, tmp_path: Path) -> Non
     assert outside.read_bytes() == b"secret one\n"
 
 
-def test_edit_refuses_a_path_through_a_junction(ws: Workspace, root: Path, tmp_path: Path) -> None:
+def test_edit_refuses_a_path_through_a_directory_symlink(
+    ws: Workspace, root: Path, tmp_path: Path
+) -> None:
     outside = tmp_path / "outside"
     write(outside / "victim.txt", "secret one\n")
     link_directory(root / "jump", outside)
 
-    with pytest.raises(WorkspaceError, match="symlink or junction"):
+    with pytest.raises(WorkspaceError, match="symlink"):
         edit(ws, "jump/victim.txt", "one", "two")
     assert (outside / "victim.txt").read_bytes() == b"secret one\n"
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="8.3 short names are a Windows feature")
-def test_edit_refuses_an_8dot3_alias_of_a_sensitive_file(ws: Workspace, root: Path) -> None:
-    write(root / ".env.production", "KEY=1\n")
-    alias = short_name(root / ".env.production")
-
-    with pytest.raises(WorkspaceError, match="sensitive"):
-        edit(ws, alias, "KEY", "X")
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="8.3 short names are a Windows feature")
-def test_edit_refuses_an_excluded_directory_reached_by_its_8dot3_alias(
-    ws: Workspace, root: Path
-) -> None:
-    """Reading .venv is allowed; changing it is not, even under its short name."""
-    alias = short_name(root / ".venv")
-
-    with pytest.raises(WorkspaceError, match="excluded directories"):
-        edit(ws, f"{alias}/lib.py", "x", "y")
-    assert (root / ".venv" / "lib.py").read_bytes() == b"x = 1\n"
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="8.3 short names are a Windows feature")
-@pytest.mark.parametrize("directory", [".venv", "node_modules"])
-def test_an_edit_refused_on_the_real_path_creates_nothing_first(
-    ws: Workspace, root: Path, monkeypatch: pytest.MonkeyPatch, directory: str
-) -> None:
-    """The MODIFY policy is applied to the real path of the file being read, before the new
-    content's temporary file exists. A later check on that temporary file would also refuse,
-    but only after creating it inside the directory nothing may be written to."""
-    from universal_ai_tools import workspace as workspace_module
-    from universal_ai_tools.workspace import PolicyRefusedError
-
-    write(root / directory / "x.txt", "old\n")
-    before = sorted(p.name for p in (root / directory).iterdir())
-    alias = short_name(root / directory)
-    created: list[str] = []
-    real_create = workspace_module._create_new_file
-
-    def recording_create(parent: object, name: str) -> object:
-        created.append(name)
-        return real_create(parent, name)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(workspace_module, "_create_new_file", recording_create)
-    assert ws.read_bytes(ws.resolve(f"{alias}/x.txt"), 4096) == b"old\n"  # reading is allowed
-
-    with pytest.raises(PolicyRefusedError, match="excluded directories"):
-        edit(ws, f"{alias}/x.txt", "old", "new")
-
-    assert created == []
-    assert sorted(p.name for p in (root / directory).iterdir()) == before
-    assert (root / directory / "x.txt").read_bytes() == b"old\n"
 
 
 # create_directory
@@ -218,14 +166,14 @@ def test_create_directory_refusals(ws: Workspace, path: str, message: str) -> No
         create_directory(ws, CreateDirectoryInput(path=path))
 
 
-def test_create_directory_never_through_a_junction(
+def test_create_directory_never_through_a_directory_symlink(
     ws: Workspace, root: Path, tmp_path: Path
 ) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
     link_directory(root / "jump", outside)
 
-    with pytest.raises(WorkspaceError, match="symlink or junction"):
+    with pytest.raises(WorkspaceError, match="symlink"):
         create_directory(ws, CreateDirectoryInput(path="jump/new"))
     assert list(outside.iterdir()) == []
 
@@ -273,17 +221,19 @@ def test_move_refusals(
     assert sorted(str(p) for p in root.rglob("*")) == before
 
 
-def test_move_never_out_through_a_junction(ws: Workspace, root: Path, tmp_path: Path) -> None:
+def test_move_never_out_through_a_directory_symlink(
+    ws: Workspace, root: Path, tmp_path: Path
+) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
     link_directory(root / "jump", outside)
 
-    with pytest.raises(WorkspaceError, match="symlink or junction"):
+    with pytest.raises(WorkspaceError, match="symlink"):
         move_path(ws, MovePathInput(source="docs/a.txt", destination="jump/a.txt"))
-    with pytest.raises(WorkspaceError, match="refusing to move a symlink or junction"):
+    with pytest.raises(WorkspaceError, match="refusing to move a symlink"):
         move_path(ws, MovePathInput(source="jump", destination="elsewhere"))
     assert list(outside.iterdir()) == []
     assert (root / "docs" / "a.txt").exists()
-    # The junction itself was not moved either.
+    # The symlink itself was not moved either.
     assert (root / "jump").exists()
     assert not (root / "elsewhere").exists()

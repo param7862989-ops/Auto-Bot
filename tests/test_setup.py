@@ -247,7 +247,7 @@ def _local_env_mode_registration(project: Path) -> dict[str, Any]:
                 "mcpServers": {
                     clients.SERVER_NAME: {
                         "type": "stdio",
-                        "command": "python.exe",
+                        "command": "org.python.python",
                         "args": ["-m", "universal_ai_tools.server"],
                         "env": {"UNIVERSAL_AI_TOOLS_WORKSPACE": str(project)},
                     }

@@ -8,8 +8,8 @@ Every filesystem operation asks this module, so a rule cannot differ between too
 
 These are pure functions of path components. Nothing here touches the filesystem.
 ``Workspace`` applies ``refusal`` twice: to the requested path, before the filesystem
-is touched, and to the real path of what it opened, which is what catches aliases such
-as Windows 8.3 short names. Whatever exports workspace files later, such as a sandbox
+is touched, and to the real path of what it opened, which is what catches another
+spelling of the same name. Whatever exports workspace files later, such as a sandbox
 snapshot, must do the same with ``Operation.READ`` rather than define its own rules.
 
 The name rules are a safety net, not a secrets scanner. A secret stored under any other
@@ -144,7 +144,8 @@ _UNSAFE_IN_LINE = re.compile(rf"[\n\r{_UNSAFE}]")
 
 
 def _fold(name: str) -> str:
-    # Windows ignores trailing dots and spaces, so ".git." names .git on such a volume.
+    # Trailing dots and spaces are ignored too, conservatively: some file systems (and
+    # tools copying files to them) drop them, so ".git." may become .git.
     return name.rstrip(". ").casefold()
 
 

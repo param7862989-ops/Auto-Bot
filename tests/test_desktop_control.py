@@ -8,9 +8,7 @@ is touched, and no mouse or keyboard input is sent: UI Automation acts on the co
 from __future__ import annotations
 
 import json
-import sys
-import threading
-import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -22,10 +20,8 @@ from universal_ai_tools import cli
 from universal_ai_tools.config import AppConfig
 from universal_ai_tools.desktop.backend import ElementInfo, Rect
 from universal_ai_tools.desktop.stop import (
-    CORNER_PIXELS,
     STOP_FILE_NAME,
     EmergencyStop,
-    in_corner,
 )
 from universal_ai_tools.desktop.tools import (
     INSPECTION_TTL_SECONDS,
@@ -36,6 +32,7 @@ from universal_ai_tools.desktop.tools import (
     InspectResult,
     PressKeysInput,
     TypeTextInput,
+    only_case_changed,
     specs,
     typing_arrived,
 )
@@ -52,7 +49,7 @@ def element(handle: int, control: str, name: str, *actions: str, **changes: Any)
         control_type=control,
         name=name,
         automation_id=f"id{handle}",
-        class_name="Generic",
+        class_name="normal",
         enabled=True,
         offscreen=False,
         password=False,
@@ -77,7 +74,10 @@ def service(state: Path, workspace: Path) -> ServiceConfig:
 @pytest.fixture
 def backend() -> FakeBackend:
     fake = FakeBackend(
-        windows={1: window(1, "notepad.exe"), 2: window(2, "claude.exe")},
+        windows={
+            1: window(1, "com.apple.textedit"),
+            2: window(2, "com.anthropic.claudefordesktop"),
+        },
         foreground=1,
         under_point=1,
     )
@@ -120,42 +120,48 @@ class Clock:
         return self.now
 
 
-# The corners.
+# The stop: only Control+Option+Esc (or 'input stop'); the mouse is not watched.
 
 
-@pytest.mark.parametrize(
-    ("x", "y"),
-    [(0, 0), (2559, 0), (0, 1439), (2559, 1439), (CORNER_PIXELS - 1, CORNER_PIXELS - 1)],
-)
-def test_the_corners_are_the_stop(x: int, y: int) -> None:
-    assert in_corner(x, y, SCREEN)
-
-
-@pytest.mark.parametrize(
-    ("x", "y"), [(1280, 720), (0, 720), (1280, 0), (CORNER_PIXELS, 0), (0, CORNER_PIXELS)]
-)
-def test_edges_and_the_middle_are_not(x: int, y: int) -> None:
-    assert not in_corner(x, y, SCREEN)
-
-
-def test_a_pointer_in_a_corner_stops_all_input_until_resumed(
+def test_the_hotkey_stops_all_input_until_resumed(
     backend: FakeBackend, desktop: Desktop, state: Path
 ) -> None:
-    backend.cursor = (0, 0)
+    assert backend.hotkey is not None
+    backend.hotkey()
     with pytest.raises(InputRefused, match="input is stopped") as refused:
         desktop.press_keys(PressKeysInput(window_id=1, keys=["enter"]))
     assert "universal-ai-tools input resume" in str(refused.value)
-    assert backend.sent == []
     assert (state / STOP_FILE_NAME).is_file()
-
-    backend.cursor = (1000, 700)  # moving away does not resume
-    with pytest.raises(InputRefused, match="input is stopped"):
-        desktop.press_keys(PressKeysInput(window_id=1, keys=["enter"]))
     with pytest.raises(InputRefused, match="input is stopped"):
         desktop.type_text(TypeTextInput(window_id=1, text="x"))
     with pytest.raises(InputRefused, match="input is stopped"):
         desktop.focus(1)
     assert backend.sent == []
+
+
+def test_without_a_working_hotkey_no_input_is_sent(backend: FakeBackend, desktop: Desktop) -> None:
+    """The hotkey is the only stop: input never runs without it."""
+    backend.hotkey_ready = False
+    capture = desktop.capture(None)
+    attempts: list[Callable[[], object]] = [
+        lambda: desktop.press_keys(PressKeysInput(window_id=1, keys=["enter"])),
+        lambda: desktop.type_text(TypeTextInput(window_id=1, text="x")),
+        lambda: desktop.click(ClickInput(window_id=1, capture_id=capture.capture_id, x=5, y=5)),
+        lambda: desktop.focus(1),
+    ]
+    for attempt in attempts:
+        with pytest.raises(InputRefused, match="hotkey Control\\+Option\\+Esc is not active"):
+            attempt()
+    assert backend.sent == []
+
+
+def test_the_mouse_does_not_stop_anything(backend: FakeBackend, desktop: Desktop) -> None:
+    backend.cursor = (0, 0)  # a corner: no longer a stop
+    desktop.press_keys(PressKeysInput(window_id=1, keys=["enter"]))
+    backend.move_cursor_after = (3, (2559, 1439))
+    desktop.type_text(TypeTextInput(window_id=1, text="0123456789"))
+    assert backend.sent[-1] == ("type", "0123456789")
+    assert desktop.stop.reason() is None
 
 
 def test_every_server_process_sees_the_stop(
@@ -176,12 +182,12 @@ def test_controls_by_name_obey_the_stop(backend: FakeBackend, desktop: Desktop) 
     assert backend.sent == []
 
 
-def test_typing_stops_when_the_mouse_moves(backend: FakeBackend, desktop: Desktop) -> None:
-    backend.move_cursor_after = (5, (1100, 700))
-    with pytest.raises(InputRefused, match="the mouse moved"):
+def test_the_hotkey_during_typing_stops_it(backend: FakeBackend, desktop: Desktop) -> None:
+    backend.press_hotkey_after = 5
+    with pytest.raises(InputRefused, match="emergency stop"):
         desktop.type_text(TypeTextInput(window_id=1, text="0123456789"))
     assert backend.sent == [("type", "01234")]
-    assert desktop.stop.reason() is None  # a nudge stops the typing, not all input
+    assert desktop.stop.reason() is not None
 
 
 def test_typing_stops_when_an_approval_dialog_opens(backend: FakeBackend, desktop: Desktop) -> None:
@@ -205,6 +211,45 @@ def test_typing_that_arrived_wrong_is_reported_as_a_failure(
     backend.garble = True
     with pytest.raises(ToolCallError, match="shows different text than was typed"):
         desktop.type_text(TypeTextInput(window_id=1, text="the quick brown fox"))
+
+
+def test_automatic_capitalization_is_named_and_still_a_failure(
+    backend: FakeBackend, desktop: Desktop
+) -> None:
+    """Live on macOS 26: TextEdit turned 'after hotkey ' into 'After hotkey '."""
+    backend.field = ""
+    backend.capitalize = True
+    with pytest.raises(ToolCallError, match="changed their capitalization") as raised:
+        desktop.type_text(TypeTextInput(window_id=1, text="after hotkey "))
+    assert "read back and matches" not in str(raised.value)
+
+
+def test_lost_characters_are_not_called_capitalization(
+    backend: FakeBackend, desktop: Desktop
+) -> None:
+    backend.field = ""
+    backend.garble = True
+    with pytest.raises(ToolCallError) as raised:
+        desktop.type_text(TypeTextInput(window_id=1, text="after hotkey "))
+    assert "capitalization" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "text", "case_only"),
+    [
+        ("", "After hotkey ", "after hotkey ", True),
+        ("end. ", "end. Next one", "next one", True),
+        ("", "after hotkey ", "after hotkey ", False),  # arrived exactly: not this case
+        ("", "Aftr hotkey ", "after hotkey ", False),  # a letter was lost
+        ("", "After hotkey", "after hotkey ", False),  # the space was lost
+        (None, "After", "after", False),
+        ("", None, "after", False),
+    ],
+)
+def test_what_counts_as_only_case_changed(
+    before: str | None, after: str | None, text: str, case_only: bool
+) -> None:
+    assert only_case_changed(before, after, text) is case_only
 
 
 def test_a_slow_application_is_given_time(
@@ -243,27 +288,6 @@ def test_what_counts_as_arrived(
     before: str | None, after: str | None, text: str, arrived: bool
 ) -> None:
     assert typing_arrived(before, after, text) is arrived
-
-
-def test_small_pointer_jitter_does_not_stop_typing(backend: FakeBackend, desktop: Desktop) -> None:
-    backend.move_cursor_after = (3, (1002, 701))
-    desktop.type_text(TypeTextInput(window_id=1, text="0123456789"))
-    assert backend.sent == [("type", "0123456789")]
-
-
-def test_a_corner_during_typing_latches_the_stop(backend: FakeBackend, desktop: Desktop) -> None:
-    backend.move_cursor_after = (2, (2559, 1439))
-    with pytest.raises(InputRefused, match="emergency stop"):
-        desktop.type_text(TypeTextInput(window_id=1, text="0123456789"))
-    assert desktop.stop.reason() is not None
-
-
-def test_clicks_into_a_corner_are_refused(backend: FakeBackend, desktop: Desktop) -> None:
-    capture = desktop.capture(None)
-    with pytest.raises(InputRefused, match="reserved for the emergency stop"):
-        desktop.click(ClickInput(window_id=1, capture_id=capture.capture_id, x=0, y=0))
-    assert backend.sent == []
-    assert desktop.stop.reason() is None
 
 
 def test_a_stop_that_cannot_be_written_holds_in_memory(
@@ -309,7 +333,7 @@ def test_the_cli_stops_and_resumes(
     assert _cli("input", "--config", str(config), "resume") == 0
     assert not (config.parent / STOP_FILE_NAME).exists()
     desktop.press_keys(PressKeysInput(window_id=1, keys=["enter"]))
-    assert backend.sent == [("keys", [0x0D])]
+    assert backend.sent == [("keys", [0x24])]  # Return
     log = (config.parent / "audit.jsonl").read_text(encoding="utf-8")
     events = [json.loads(line)["event"] for line in log.splitlines()]
     assert events == ["input_stop", "input_resume"]
@@ -324,11 +348,11 @@ def test_input_can_be_limited_to_named_programs(tmp_path: Path) -> None:
     config.parent.mkdir()
     config.write_text(f"version = 1\nworkspace = {json.dumps(str(workspace))}\n", encoding="utf-8")
 
-    assert _cli("config", "--config", str(config), "allow-input", "Notepad.EXE") == 0
-    assert read_config_file(config).input.allowed_processes == ("notepad.exe",)
-    for bad in (["C:\\Windows\\notepad.exe"], ["notepad"], []):
+    assert _cli("config", "--config", str(config), "allow-input", "com.apple.TextEdit") == 0
+    assert read_config_file(config).input.allowed_processes == ("com.apple.textedit",)
+    for bad in (["/Applications/TextEdit.app"], ["TextEdit"], []):
         assert _cli("config", "--config", str(config), "allow-input", *bad) == 2
-    assert read_config_file(config).input.allowed_processes == ("notepad.exe",)
+    assert read_config_file(config).input.allowed_processes == ("com.apple.textedit",)
     assert _cli("config", "--config", str(config), "allow-input", "--clear") == 0
     assert read_config_file(config).input.allowed_processes == ()
 
@@ -355,8 +379,8 @@ def test_inspection_says_when_input_is_refused(backend: FakeBackend, desktop: De
     result = desktop.inspect(InspectInput(window_id=2))
     assert result.accepts_input is False
     assert result.refusal is not None
-    assert "claude.exe" in result.refusal
-    with pytest.raises(InputRefused, match=r"claude\.exe"):
+    assert "com.anthropic.claudefordesktop" in result.refusal
+    with pytest.raises(InputRefused, match=r"com\.anthropic\.claudefordesktop"):
         desktop.act_on_element(2, result.inspection_id, "e0", "invoke")
     assert backend.sent == []
 
@@ -432,7 +456,7 @@ def test_a_replaced_window_is_refused(backend: FakeBackend, desktop: Desktop) ->
     inspection = desktop.inspect(InspectInput(window_id=1)).inspection_id
     # Another program now owns window id 1, and the element reports that program too, so
     # only the window's own check can tell.
-    backend.windows[1] = window(1, "notepad.exe", pid=5555)
+    backend.windows[1] = window(1, "com.apple.textedit", pid=5555)
     backend.live[11] = element(11, "button", "Save", "invoke", process_id=5555)
     with pytest.raises(InputRefused, match="the window now belongs to another program"):
         desktop.act_on_element(1, inspection, "e0", "invoke")
@@ -445,7 +469,7 @@ def test_inspections_expire_and_belong_to_one_window(
     clock = Clock()
     desktop = Desktop(backend, service(state, tmp_path), clock=clock)
     inspection = desktop.inspect(InspectInput(window_id=1)).inspection_id
-    backend.windows[3] = window(3, "notepad.exe")
+    backend.windows[3] = window(3, "com.apple.textedit")
     with pytest.raises(InputRefused, match="is of window 1"):
         desktop.act_on_element(3, inspection, "e0", "invoke")
     with pytest.raises(InputRefused, match="unknown inspection_id"):
@@ -511,200 +535,3 @@ def test_controls_by_name_need_the_screen(
     assert "invoke_element" not in names
     assert "set_element_value" not in names
     assert "inspect_window" not in names
-
-
-# Real Windows controls, in a window of this process.
-
-
-def _control_window() -> Any:
-    """A small window with a check box and a text field, run on its own thread."""
-    import ctypes
-    from ctypes import wintypes
-
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    lresult = ctypes.c_ssize_t
-    wndproc_type = ctypes.WINFUNCTYPE(
-        lresult, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
-    )
-    user32.DefWindowProcW.argtypes = [
-        wintypes.HWND,
-        wintypes.UINT,
-        wintypes.WPARAM,
-        wintypes.LPARAM,
-    ]
-    user32.DefWindowProcW.restype = lresult
-    user32.CreateWindowExW.argtypes = [
-        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_int,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND, wintypes.HMENU,
-        wintypes.HINSTANCE, wintypes.LPVOID,
-    ]  # fmt: skip
-    user32.CreateWindowExW.restype = wintypes.HWND
-    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    user32.SendMessageW.restype = lresult
-    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    user32.PostThreadMessageW.argtypes = [
-        wintypes.DWORD,
-        wintypes.UINT,
-        wintypes.WPARAM,
-        wintypes.LPARAM,
-    ]
-    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    # 64-bit handles: without these, ctypes would cut them to 32-bit ints.
-    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
-    user32.GetMessageW.argtypes = [
-        ctypes.POINTER(wintypes.MSG),
-        wintypes.HWND,
-        wintypes.UINT,
-        wintypes.UINT,
-    ]
-    user32.GetMessageW.restype = wintypes.BOOL
-    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
-    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
-    user32.DispatchMessageW.restype = lresult
-
-    class WndClass(ctypes.Structure):
-        _fields_ = (
-            ("style", wintypes.UINT), ("lpfnWndProc", wndproc_type), ("cbClsExtra", ctypes.c_int),
-            ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HINSTANCE),
-            ("hIcon", wintypes.HICON), ("hCursor", wintypes.HANDLE),
-            ("hbrBackground", wintypes.HBRUSH), ("lpszMenuName", wintypes.LPCWSTR),
-            ("lpszClassName", wintypes.LPCWSTR),
-        )  # fmt: skip
-
-    user32.RegisterClassW.argtypes = [ctypes.POINTER(WndClass)]
-    user32.RegisterClassW.restype = wintypes.ATOM
-
-    def procedure(hwnd: int, message: int, wparam: int, lparam: int) -> int:
-        return int(user32.DefWindowProcW(hwnd, message, wparam, lparam))
-
-    callback = wndproc_type(procedure)
-    class_name = f"UATControlTest{time.time_ns()}"
-    ready = threading.Event()
-    handles: dict[str, int] = {}
-
-    def run() -> None:
-        instance = kernel32.GetModuleHandleW(None)
-        user32.RegisterClassW(
-            ctypes.byref(
-                WndClass(lpfnWndProc=callback, hInstance=instance, lpszClassName=class_name)
-            )
-        )
-        parent = user32.CreateWindowExW(
-            0x08000000 | 0x80, class_name, "UAT control test", 0x10000000 | 0x00C00000,
-            40, 40, 320, 160, None, None, instance, None,
-        )  # fmt: skip
-        check = user32.CreateWindowExW(
-            0, "BUTTON", "UAT check", 0x40000000 | 0x10000000 | 3, 10, 10, 200, 24,
-            parent, None, instance, None,
-        )  # fmt: skip
-        edit = user32.CreateWindowExW(
-            0, "EDIT", "before", 0x40000000 | 0x10000000 | 0x00800000 | 0x80, 10, 44, 280, 24,
-            parent, None, instance, None,
-        )  # fmt: skip
-        handles.update(parent=parent or 0, check=check or 0, edit=edit or 0,
-                       thread=kernel32.GetCurrentThreadId())  # fmt: skip
-        ready.set()
-        message = wintypes.MSG()
-        while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
-            user32.TranslateMessage(ctypes.byref(message))
-            user32.DispatchMessageW(ctypes.byref(message))
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    ready.wait(10)
-
-    def text(hwnd: int) -> str:
-        buffer = ctypes.create_unicode_buffer(256)
-        user32.GetWindowTextW(hwnd, buffer, 256)
-        return buffer.value
-
-    def checked() -> bool:
-        return bool(user32.SendMessageW(handles["check"], 0x00F0, 0, 0))
-
-    def close() -> None:
-        user32.PostMessageW(handles["parent"], 0x0010, 0, 0)
-        user32.PostThreadMessageW(handles["thread"], 0x0012, 0, 0)
-        thread.join(5)
-
-    return handles, text, checked, close, callback
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="UI Automation is Windows only")
-def test_real_controls_are_found_and_used_by_name() -> None:
-    from universal_ai_tools.desktop.win32 import Win32Backend
-
-    handles, text, checked, close, _keep = _control_window()
-    if not handles.get("parent"):
-        pytest.skip("cannot create a window here")
-    try:
-        backend = Win32Backend()
-        try:
-            found, truncated = backend.inspect_window(handles["parent"], 50)
-        except OSError as exc:
-            pytest.skip(f"UI Automation is not available: {exc}")
-        by_name = {e.name: e for e in found}
-        assert not truncated
-        check = by_name["UAT check"]
-        assert check.control_type == "check box"
-        assert "toggle" in check.actions
-        edit = next(e for e in found if e.control_type == "edit")
-        assert edit.value == "before"
-        assert "set_value" in edit.actions
-
-        assert backend.element_action(check.handle, "toggle", None) is True
-        assert backend.element_action(edit.handle, "set_value", "after by name") is True
-        deadline = time.monotonic() + 5
-        while (not checked() or text(handles["edit"]) != "after by name") and (
-            time.monotonic() < deadline
-        ):
-            time.sleep(0.05)
-        assert checked()
-        assert text(handles["edit"]) == "after by name"
-
-        state = backend.element_state(edit.handle)
-        assert state is not None
-        assert state.value == "after by name"
-        backend.forget_elements([check.handle, edit.handle])
-        assert backend.element_state(edit.handle) is None
-    finally:
-        close()
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="the real backend is Windows only")
-def test_real_pointer_and_primary_screen() -> None:
-    from universal_ai_tools.desktop.win32 import Win32Backend
-
-    backend = Win32Backend()
-    screen = backend.primary_screen()
-    if screen.width <= 0:
-        pytest.skip("no interactive desktop")
-    try:
-        x, y = backend.cursor_position()
-    except OSError:
-        pytest.skip("no pointer here")
-    assert isinstance(x, int)
-    assert isinstance(y, int)
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="keyboard layouts are Windows only")
-def test_characters_map_to_real_keys_on_this_layout() -> None:
-    """Typing sends real keys where the layout has them (live: Unicode key events were
-    misread by the Windows 11 Notepad). Reads the layout only; sends nothing."""
-    import ctypes
-
-    from universal_ai_tools.desktop.win32 import _layout_keys
-
-    key = _layout_keys()
-    if ctypes.WinDLL("user32").GetKeyState(0x14) & 1:
-        assert key("a") is None  # Caps Lock: Unicode events, never inverted letters
-        return
-    lower, upper, digit = key("a"), key("A"), key("5")
-    if lower is None:
-        pytest.skip("this keyboard layout has no 'a' key")
-    assert lower[0] == upper[0] == 0x41  # type: ignore[index]
-    assert lower[2] is False
-    assert upper[2] is True  # type: ignore[index]
-    assert digit is not None
-    assert key("\U0001f600") is None  # no key: a Unicode key event instead

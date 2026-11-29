@@ -113,76 +113,6 @@ def outside(tmp_path: Path) -> Path:
 # Deterministic: another process acts while a call holds a directory or file.
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows handles pin the path")
-def test_other_process_cannot_move_or_delete_pinned_directories(
-    workspace: Workspace, root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    write(root / "a" / "b" / "c.txt", INSIDE)
-    target = root / "a" / "b"
-    results: dict[str, int] = {}
-    real_open = workspace_module._open_file
-
-    def attempt_then_open(directory: workspace_module._Directory, name: str) -> int:
-        results["rename parent"] = in_other_process(
-            _TRY_OPERATION, "rename", target, root / "a" / "moved"
-        )
-        results["rename grandparent"] = in_other_process(
-            _TRY_OPERATION, "rename", root / "a", root / "moved"
-        )
-        results["replace parent"] = in_other_process(
-            _TRY_OPERATION, "replace", target, root / "a" / "moved"
-        )
-        return real_open(directory, name)
-
-    monkeypatch.setattr(workspace_module, "_open_file", attempt_then_open)
-
-    assert read_file(workspace, "a/b/c.txt").content == INSIDE
-    assert results == dict.fromkeys(results, REFUSED)
-    assert len(results) == 3
-    # Control: with no call in progress, the same operation succeeds.
-    assert in_other_process(_TRY_OPERATION, "rename", target, root / "a" / "moved") == 0
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows handles pin the path")
-def test_other_process_cannot_delete_a_directory_being_listed(
-    workspace: Workspace, root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (root / "empty").mkdir()
-    results: list[int] = []
-    real_scan = workspace_module._scan_entries
-
-    def attempt_then_scan(directory: workspace_module._Directory) -> list[os.DirEntry[str]]:
-        results.append(in_other_process(_TRY_OPERATION, "rmdir", root / "empty"))
-        return real_scan(directory)
-
-    monkeypatch.setattr(workspace_module, "_scan_entries", attempt_then_scan)
-
-    assert list_files(workspace, "empty").entries == []
-    assert results == [REFUSED]
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows share modes")
-def test_other_process_cannot_touch_a_file_being_created(
-    workspace: Workspace, root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    results: dict[str, int] = {}
-    real_write = workspace_module._write_all
-
-    def attempt_then_write(fd: int, data: bytes) -> None:
-        target = root / "new.txt"
-        results["open"] = in_other_process(_TRY_READ, target)
-        results["rename"] = in_other_process(_TRY_OPERATION, "rename", target, root / "moved.txt")
-        results["delete"] = in_other_process(_TRY_OPERATION, "unlink", target)
-        real_write(fd, data)
-
-    monkeypatch.setattr(workspace_module, "_write_all", attempt_then_write)
-
-    write_file(workspace, "new.txt", "data")
-
-    assert results == {"open": REFUSED, "rename": REFUSED, "delete": REFUSED}
-    assert (root / "new.txt").read_bytes() == b"data"
-
-
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX allows renaming an open directory")
 def test_other_process_swap_cannot_redirect_a_pinned_read(
     workspace: Workspace, root: Path, outside: Path, monkeypatch: pytest.MonkeyPatch
@@ -355,44 +285,6 @@ def test_concurrent_parent_replacement_never_escapes(
 
 LISTING_SECONDS = 2.0
 LISTING_ROUNDS = 4
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows handles pin the path")
-def test_concurrent_parent_replacement_is_blocked_by_the_listing_alone(
-    workspace: Workspace, root: Path, outside: Path
-) -> None:
-    """Only listings run, so only directory handles are open: no file handle, no control.
-
-    In the test above, the files that reads and writes hold open inside ``sub`` also stop
-    the attacker's renames, so it passes even when the directory handles do not pin
-    anything. Here nothing but the pinned directory chain can refuse them.
-    """
-    write(root / "sub" / "a.txt", INSIDE)
-    write(outside / OUTSIDE_ONLY_NAME, OUTSIDE)
-    counts: Counter[str] = Counter()
-    blocked = cycles = 0
-
-    # A few short rounds, stopping at the first that shows a refused rename, so a busy
-    # machine gets more chances. Directory handles that do not pin show none in any round.
-    for _ in range(LISTING_ROUNDS):
-        (root.parent / "stop").unlink(missing_ok=True)
-        with attacker("parent", root, outside, "junction") as report:
-            started = time.monotonic()
-            while time.monotonic() - started < LISTING_SECONDS:
-                listing = attempt(counts, "list", lambda: list_files(workspace, "sub"))
-                assert listing is None or OUTSIDE_ONLY_NAME not in listing.model_dump_json()
-        blocked += report["first_step_blocked"]
-        cycles += report["cycles"]
-        _restore_sub(root)
-        if blocked:
-            break
-
-    print(f"RACE listing: {dict(counts)} cycles={cycles} first_step_blocked={blocked}")
-    assert cycles > 0
-    assert counts["list returned"] > 0
-    # Renames refused by the kernel while a listing held the chain of directory handles.
-    assert blocked > 0
-    assert sorted(os.listdir(outside)) == sorted(["a.txt", OUTSIDE_ONLY_NAME])
 
 
 def _restore_sub(root: Path) -> None:

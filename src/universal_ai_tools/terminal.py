@@ -4,14 +4,14 @@ This is the only module of the server that starts processes, and it is imported 
 ``[terminal] enabled = true`` in the config file. The permission model:
 
 * **Which programs.** Only the programs listed in ``[terminal] programs``, resolved once at
-  startup to absolute paths. The tool's schema offers exactly those names. A name is
-  looked up on PATH (absolute PATH entries only, skipping any inside the workspace and the
-  Windows Store's app-execution aliases); a path must be absolute. Only ``.exe`` and
-  ``.com`` files are accepted on Windows, because ``.bat`` and ``.cmd`` files run through
-  ``cmd.exe`` and their arguments can be reinterpreted as commands. Shells, script hosts,
+  startup to absolute paths. The tool's schema offers exactly those names, as you wrote
+  them (``python``, even if that is a symlink to ``python3.13``). A name is looked up on
+  PATH (absolute PATH entries only, skipping any inside the workspace); a path must be
+  absolute. Shells, program launchers (``env``, ``xargs``, ``open``, ``osascript``, ...),
   and system-administration and privilege tools (``BLOCKED_PROGRAMS``) are refused even
-  when listed. A program inside the workspace is refused, because the file tools could
-  replace it.
+  when listed, whether named directly, reached through a symlink, or named as the
+  interpreter of a ``#!`` script. A program inside the workspace is refused, because the
+  file tools could replace it.
 * **No shell.** The program receives the argument list as given; there are no pipes,
   redirection, wildcards, or variables to expand.
 * **Approval.** Every command is shown to the user, with its full path, arguments,
@@ -19,15 +19,17 @@ This is the only module of the server that starts processes, and it is imported 
   no auto-approval for commands.
 * **Bounds.** One command at a time per server process. A time limit (at most
   ``max_timeout_seconds``). stdout and stderr are each kept up to ``max_output_bytes``.
-  On Windows the process starts suspended inside a Job Object that kills every process in
-  it when the command ends, times out, or is cancelled, so it cannot leave children
-  running. On POSIX it gets its own process group, which is killed the same way.
-* **Environment.** A short allowlist of variables (``PATH``, ``SYSTEMROOT``, ``TEMP``,
-  ``USERPROFILE``, ...). Everything else in the server's environment, such as tokens a
-  client passed to it, is not inherited.
-* **No elevation.** The process is created with ``CreateProcess``, which never shows a UAC
-  prompt: a program that requires administrator rights fails to start. The server refuses
-  to start the terminal at all when it is itself elevated (``server.check_privileges``).
+  The program gets its own session and process group. While it runs, its descendants are
+  recorded (with their start times, so a reused process id is never mistaken for one).
+  When it ends, times out, or is cancelled, the process group and every recorded
+  descendant still running are killed. A descendant that starts and leaves its group
+  between two checks (about 20 ms apart) can escape; macOS has no job object to prevent it.
+* **Environment.** A short allowlist of variables (``PATH``, ``HOME``, ``TMPDIR``, ``LANG``,
+  ...). Everything else in the server's environment, such as tokens a client passed to it
+  or ``SSH_AUTH_SOCK``, is not inherited.
+* **No elevation.** The program is started directly, never through ``sudo``, and
+  ``sudo``-like tools are refused. The server refuses to start the terminal at all when it
+  is itself running as root (``server.check_privileges``).
 
 What it does not do: confine the program. Once started, it runs with the user's own rights
 and can read, change, or delete anything the user can, and use the network. The working
@@ -37,13 +39,14 @@ directory is the only thing tied to the workspace. That is why every command nee
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import locale
 import os
 import re
 import shlex
+import signal
 import stat
 import subprocess
-import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -73,38 +76,44 @@ MAX_ARG_CHARS = 8192
 
 BLOCKED_PROGRAMS = frozenset(
     {
-        # Shells and script hosts: they would turn one approved command into any command.
-        "cmd", "command", "powershell", "powershell_ise", "pwsh", "bash", "sh", "zsh", "fish",
-        "dash", "ksh", "csh", "tcsh", "nu", "wsl", "wslhost", "wscript", "cscript", "mshta",
-        "rundll32", "regsvr32", "conhost", "openconsole", "wt", "windowsterminal", "explorer",
-        "start", "forfiles", "hh", "msbuild", "installutil",
-        # Privilege, accounts, services, boot, disks, and system configuration.
-        "runas", "sudo", "gsudo", "doas", "su", "pkexec", "msiexec", "schtasks", "at", "sc",
-        "net", "net1", "netsh", "bcdedit", "bootcfg", "diskpart", "format", "fsutil",
-        "takeown", "icacls", "cacls", "wmic", "reg", "regedit", "regedt32", "setx", "mmc",
-        "control", "vssadmin", "wbadmin", "wevtutil", "shutdown", "cipher", "sdelete",
-        "certutil", "bitsadmin", "systemctl", "launchctl", "crontab", "mkfs", "dd", "chown",
-        "chmod", "mount", "umount", "osascript",
+        # Shells: they would turn one approved command into any command.
+        "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "nu", "pwsh", "elvish",
+        "xonsh",
+        # Programs that run another program, a script, or a file's default app.
+        "env", "xargs", "nohup", "nice", "renice", "caffeinate", "arch", "time", "timeout",
+        "gtimeout", "exec", "script", "screen", "tmux", "expect", "sandbox-exec", "open",
+        "osascript", "automator", "shortcuts", "at", "batch", "atrun", "launchctl", "crontab",
+        "login", "watch", "parallel",
+        # Privilege, accounts, keychain, security and privacy settings.
+        "sudo", "su", "doas", "sudoedit", "security", "dscl", "dseditgroup", "sysadminctl",
+        "spctl", "csrutil", "tccutil", "codesign", "authorizationdb", "passwd", "chpass",
+        "fdesetup", "profiles", "nvram", "bless",
+        # System configuration, services, disks, and installs.
+        "defaults", "systemsetup", "networksetup", "scutil", "pmset", "diskutil", "hdiutil",
+        "asr", "installer", "softwareupdate", "kextload", "kextunload", "kmutil",
+        "systemextensionsctl",
+        "shutdown", "halt", "reboot", "mount", "umount", "newfs_apfs", "dd", "chown", "chmod",
+        "chflags", "xattr", "mkfile", "lsregister", "pkgutil",
     }
 )  # fmt: skip
 
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,99}")
-_WINDOWS_SUFFIXES = (".exe", ".com")
-_IO_REPARSE_TAG_APPEXECLINK = 0x8000001B
-
-_ENVIRONMENT_ALLOWLIST_WINDOWS = frozenset(
+_MACH_O_MAGIC = frozenset(
     {
-        "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP",
-        "USERPROFILE", "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH", "APPDATA",
-        "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
-        "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432", "PUBLIC",
-        "ALLUSERSPROFILE", "COMPUTERNAME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
-        "PROCESSOR_IDENTIFIER", "OS", "LANG", "LC_ALL", "TZ",
+        b"\xcf\xfa\xed\xfe",  # 64-bit, little-endian
+        b"\xce\xfa\xed\xfe",  # 32-bit, little-endian
+        b"\xca\xfe\xba\xbe",  # universal (fat)
+        b"\xca\xfe\xba\xbf",  # universal (fat, 64-bit offsets)
+    }
+)
+_MAX_SHEBANG = 256
+
+_ENVIRONMENT_ALLOWLIST = frozenset(
+    {
+        "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES",
+        "TMPDIR", "TZ", "__CF_USER_TEXT_ENCODING",
     }
 )  # fmt: skip
-_ENVIRONMENT_ALLOWLIST_POSIX = frozenset(
-    {"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ"}
-)
 
 
 @dataclass(frozen=True)
@@ -149,14 +158,11 @@ def resolve_programs(
 
 
 def _program_name(path: Path) -> str:
-    name = path.name.casefold()
-    if sys.platform == "win32" and name.endswith(_WINDOWS_SUFFIXES):
-        name = name[: -len(".exe")]
-    return name
+    return path.name.casefold()
 
 
 def _resolve(entry: str, workspace_root: Path, environ: Mapping[str, str]) -> Program:
-    if "/" in entry or "\\" in entry:
+    if "/" in entry:
         candidate = Path(entry)
         if not candidate.is_absolute():
             raise ValueError("a path must be absolute; give a bare name to search PATH")
@@ -170,26 +176,59 @@ def _resolve(entry: str, workspace_root: Path, environ: Mapping[str, str]) -> Pr
         if found is None:
             raise ValueError("not found on PATH (absolute PATH entries outside the workspace)")
     real = found.resolve()
-    name = _program_name(Path(entry)) if "/" not in entry and "\\" not in entry else None
-    for candidate_name in {name or _program_name(real), _program_name(real), _program_name(found)}:
-        if candidate_name in BLOCKED_PROGRAMS:
-            raise ValueError(f"'{candidate_name}' is a shell or system tool and is always refused")
+    # The name the schema offers is the one you listed (a symlink's own name), never the
+    # target's: /usr/local/bin/python may point at python3.13.
+    name = _program_name(found)
+    _refuse_blocked({name, _program_name(real)})
+    interpreter = _script_interpreter(real)
+    if interpreter is not None:
+        _refuse_blocked({_program_name(Path(interpreter))})
     if real.is_relative_to(workspace_root) or found.is_relative_to(workspace_root):
         raise ValueError(
             "programs inside the workspace are refused (the file tools could change them)"
         )
-    return Program(name=name or _program_name(real), path=found)
+    return Program(name=name, path=found)
+
+
+def _refuse_blocked(names: set[str]) -> None:
+    for candidate_name in sorted(names):
+        if candidate_name in BLOCKED_PROGRAMS:
+            raise ValueError(
+                f"'{candidate_name}' is a shell, launcher, or system tool and is always refused"
+            )
+
+
+def _script_interpreter(path: Path) -> str | None:
+    """For a ``#!`` script, the program that runs it (``/usr/bin/env X`` gives ``X``).
+
+    Raises:
+        ValueError: If the file is neither a Mach-O program nor a ``#!`` script.
+    """
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(_MAX_SHEBANG)
+    except OSError:
+        raise ValueError("cannot be read") from None
+    if head[:4] in _MACH_O_MAGIC:
+        return None
+    if not head.startswith(b"#!"):
+        raise ValueError("is neither a program nor a #! script")
+    line = head[2:].split(b"\n", 1)[0].decode("utf-8", "replace").strip()
+    words = line.split()
+    if not words:
+        raise ValueError("has an empty #! line")
+    if Path(words[0]).name == "env":
+        arguments = [word for word in words[1:] if not word.startswith("-")]
+        if not arguments:
+            raise ValueError("has a #! line that names no interpreter")
+        return arguments[0]
+    return words[0]
 
 
 def _search_path(name: str, workspace_root: Path, environ: Mapping[str, str]) -> Path | None:
-    path_value = next((v for k, v in environ.items() if k.upper() == "PATH"), "")
-    if sys.platform == "win32":
-        suffix_given = name.casefold().endswith(_WINDOWS_SUFFIXES)
-        names = [name] if suffix_given else [name + suffix for suffix in _WINDOWS_SUFFIXES]
-    else:
-        names = [name]
+    path_value = environ.get("PATH", "")
     for directory in path_value.split(os.pathsep):
-        directory = directory.strip().strip('"')
+        directory = directory.strip()
         if not directory or not os.path.isabs(directory):
             continue
         base = Path(directory)
@@ -198,29 +237,13 @@ def _search_path(name: str, workspace_root: Path, environ: Mapping[str, str]) ->
                 continue
         except OSError:
             continue
-        for candidate_name in names:
-            found = _usable(base / candidate_name)
-            if found is not None:
-                return found
+        found = _usable(base / name)
+        if found is not None:
+            return found
     return None
 
 
 def _usable(path: Path) -> Path | None:
-    try:
-        st = path.lstat()
-    except OSError:
-        return None
-    if sys.platform == "win32":
-        if not path.name.casefold().endswith(_WINDOWS_SUFFIXES):
-            return None
-        # Store "app execution aliases" (WindowsApps\python.exe) are not real programs.
-        if getattr(st, "st_reparse_tag", 0) == _IO_REPARSE_TAG_APPEXECLINK:
-            return None
-        try:
-            st = path.stat()
-        except OSError:
-            return None
-        return path if stat.S_ISREG(st.st_mode) and st.st_size > 0 else None
     try:
         st = path.stat()
     except OSError:
@@ -231,11 +254,8 @@ def _usable(path: Path) -> Path | None:
 def child_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """The allowlisted part of ``environ``, for a started program."""
     environ = os.environ if environ is None else environ
-    if sys.platform == "win32":
-        kept = {k: v for k, v in environ.items() if k.upper() in _ENVIRONMENT_ALLOWLIST_WINDOWS}
-    else:
-        kept = {k: v for k, v in environ.items() if k in _ENVIRONMENT_ALLOWLIST_POSIX}
-        kept["TERM"] = "dumb"
+    kept = {k: v for k, v in environ.items() if k in _ENVIRONMENT_ALLOWLIST}
+    kept["TERM"] = "dumb"
     kept["NO_COLOR"] = "1"
     return kept
 
@@ -328,8 +348,6 @@ def redacted_arguments(args: list[str]) -> list[str]:
 
 
 def display_command(program: str, args: list[str]) -> str:
-    if sys.platform == "win32":
-        return subprocess.list2cmdline([program, *args])
     return shlex.join([program, *args])
 
 
@@ -366,12 +384,14 @@ class CommandRunner:
         limit = self._settings.max_output_bytes
         started = time.monotonic()
         with self._workspace.pinned_directory(cwd) as (relative, absolute):
-            process, job = _start(program.path, args, absolute)
+            process = _start(program.path, args, absolute)
+        descendants = _Descendants(process.pid)
         stdout = _Capture(process.stdout, limit)
         stderr = _Capture(process.stderr, limit)
         timed_out = False
         try:
             while process.poll() is None:
+                descendants.record()
                 if time.monotonic() - started > timeout:
                     timed_out = True
                     break
@@ -379,7 +399,7 @@ class CommandRunner:
         finally:
             # Whether it finished, timed out, or the call was cancelled: nothing it started
             # may keep running.
-            _stop(process, job)
+            _stop(process, descendants)
             with anyio.CancelScope(shield=True):
                 await anyio.to_thread.run_sync(_join, stdout, stderr)
         duration = time.monotonic() - started
@@ -407,151 +427,127 @@ def _join(*captures: _Capture) -> None:
         capture.thread.join(timeout=5)
 
 
-if sys.platform == "win32":
-    import ctypes
-    from ctypes import wintypes
-
-    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _ntdll = ctypes.WinDLL("ntdll")
-    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    _kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-    _kernel32.SetInformationJobObject.argtypes = [
-        wintypes.HANDLE,
-        ctypes.c_int,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-    ]
-    _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    _kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
-    _ntdll.NtResumeProcess.restype = ctypes.c_long
-
-    class _BasicLimits(ctypes.Structure):
-        _fields_ = (
-            ("PerProcessUserTimeLimit", ctypes.c_int64),
-            ("PerJobUserTimeLimit", ctypes.c_int64),
-            ("LimitFlags", wintypes.DWORD),
-            ("MinimumWorkingSetSize", ctypes.c_size_t),
-            ("MaximumWorkingSetSize", ctypes.c_size_t),
-            ("ActiveProcessLimit", wintypes.DWORD),
-            ("Affinity", ctypes.c_size_t),
-            ("PriorityClass", wintypes.DWORD),
-            ("SchedulingClass", wintypes.DWORD),
+def _start(path: Path, args: list[str], cwd: str) -> subprocess.Popen[bytes]:
+    try:
+        return subprocess.Popen(  # noqa: S603 - a resolved, approved program; no shell
+            [str(path), *args],
+            executable=str(path),
+            cwd=cwd,
+            env=child_environment(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+            close_fds=True,
+            start_new_session=True,
         )
-
-    class _IoCounters(ctypes.Structure):
-        _fields_ = tuple((name, ctypes.c_uint64) for name in (
-            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
-            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
-        ))  # fmt: skip
-
-    class _ExtendedLimits(ctypes.Structure):
-        _fields_ = (
-            ("BasicLimitInformation", _BasicLimits),
-            ("IoInfo", _IoCounters),
-            ("ProcessMemoryLimit", ctypes.c_size_t),
-            ("JobMemoryLimit", ctypes.c_size_t),
-            ("PeakProcessMemoryUsed", ctypes.c_size_t),
-            ("PeakJobMemoryUsed", ctypes.c_size_t),
-        )
-
-    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
-    _JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION = 0x400
-    _EXTENDED_LIMIT_INFORMATION = 9
-    _CREATE_SUSPENDED = 0x4
-    _CREATE_NO_WINDOW = 0x08000000
-    _CREATE_NEW_PROCESS_GROUP = 0x200
-
-    def _new_job() -> int:
-        job = _kernel32.CreateJobObjectW(None, None)
-        if not job:
-            raise ctypes.WinError(ctypes.get_last_error())
-        info = _ExtendedLimits()
-        info.BasicLimitInformation.LimitFlags = (
-            _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | _JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
-        )
-        if not _kernel32.SetInformationJobObject(
-            job, _EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)
-        ):
-            error = ctypes.get_last_error()
-            _kernel32.CloseHandle(job)
-            raise ctypes.WinError(error)
-        return int(job)
-
-    def _start(path: Path, args: list[str], cwd: str) -> tuple[subprocess.Popen[bytes], int | None]:
-        job = _new_job()
-        try:
-            process = subprocess.Popen(  # noqa: S603 - a resolved, approved program; no shell
-                [str(path), *args],
-                executable=str(path),
-                cwd=cwd,
-                env=child_environment(),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                shell=False,
-                close_fds=True,
-                creationflags=_CREATE_SUSPENDED | _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP,
-            )
-        except OSError as exc:
-            _kernel32.CloseHandle(job)
-            raise ToolCallError(_start_error(exc)) from None
-        handle = int(process._handle)  # type: ignore[attr-defined]
-        # The process cannot start a child before it is in the job: it is still suspended.
-        if (
-            not _kernel32.AssignProcessToJobObject(job, handle)
-            or _ntdll.NtResumeProcess(handle) != 0
-        ):
-            process.kill()
-            _kernel32.CloseHandle(job)
-            process.wait()
-            raise ToolCallError("the program could not be started inside a job object")
-        return process, job
-
-    def _stop(process: subprocess.Popen[bytes], job: int | None) -> None:
-        if job is not None:
-            _kernel32.TerminateJobObject(job, 1)
-            _kernel32.CloseHandle(job)
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-
-else:
-    import signal
-
-    def _start(path: Path, args: list[str], cwd: str) -> tuple[subprocess.Popen[bytes], int | None]:
-        try:
-            process = subprocess.Popen(  # noqa: S603 - a resolved, approved program; no shell
-                [str(path), *args],
-                executable=str(path),
-                cwd=cwd,
-                env=child_environment(),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                shell=False,
-                close_fds=True,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            raise ToolCallError(_start_error(exc)) from None
-        return process, None
-
-    def _stop(process: subprocess.Popen[bytes], job: int | None) -> None:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
+    except OSError as exc:
+        raise ToolCallError(f"the program could not be started ({type(exc).__name__})") from None
 
 
-def _start_error(exc: OSError) -> str:
-    if getattr(exc, "winerror", None) == 740:
-        return "the program requires administrator rights; it is never started elevated"
-    return f"the program could not be started ({type(exc).__name__})"
+def _stop(process: subprocess.Popen[bytes], descendants: _Descendants) -> None:
+    descendants.record()
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
+    descendants.kill()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+
+
+class _BsdInfo(ctypes.Structure):
+    """``struct proc_bsdinfo`` from <sys/proc_info.h>."""
+
+    _fields_ = (
+        ("pbi_flags", ctypes.c_uint32),
+        ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32),
+        ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32),
+        ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32),
+        ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32),
+        ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32),
+        ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16),
+        ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32),
+        ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32),
+        ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32),
+        ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64),
+        ("pbi_start_tvusec", ctypes.c_uint64),
+    )
+
+
+_libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+_libproc.proc_pidinfo.argtypes = [
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_uint64,
+    ctypes.c_void_p,
+    ctypes.c_int,
+]
+_libproc.proc_pidinfo.restype = ctypes.c_int
+_libproc.proc_listchildpids.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+_libproc.proc_listchildpids.restype = ctypes.c_int
+_PROC_PIDTBSDINFO = 3
+_MAX_CHILDREN = 4096
+
+
+def _start_time(pid: int) -> tuple[int, int] | None:
+    """When ``pid`` started, or None if there is no such process (or it is not ours)."""
+    info = _BsdInfo()
+    size = ctypes.sizeof(info)
+    if _libproc.proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, ctypes.byref(info), size) != size:
+        return None
+    return info.pbi_start_tvsec, info.pbi_start_tvusec
+
+
+def _children(pid: int) -> list[int]:
+    buffer = (ctypes.c_int * _MAX_CHILDREN)()
+    count = _libproc.proc_listchildpids(pid, buffer, ctypes.sizeof(buffer))
+    if count <= 0:
+        return []
+    # It returns a count of process ids (older systems: of bytes); never read past the end.
+    count = min(count, _MAX_CHILDREN)
+    return [buffer[i] for i in range(count) if buffer[i] > 0]
+
+
+class _Descendants:
+    """Every process started under one command that has been seen, with its start time."""
+
+    def __init__(self, root: int) -> None:
+        self._root = root
+        self._seen: dict[int, tuple[int, int]] = {}
+
+    def record(self) -> None:
+        pending = [self._root, *self._seen]
+        visited: set[int] = set()
+        while pending:
+            pid = pending.pop()
+            if pid in visited:
+                continue
+            visited.add(pid)
+            for child in _children(pid):
+                if child not in self._seen:
+                    started = _start_time(child)
+                    if started is not None:
+                        self._seen[child] = started
+                pending.append(child)
+
+    def kill(self) -> None:
+        for pid, started in self._seen.items():
+            # The id may have been reused by an unrelated process since; only the same
+            # process (same start time) is killed.
+            if _start_time(pid) == started:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGKILL)
 
 
 def specs(workspace: Workspace, settings: TerminalSettings) -> list[ToolSpec[Any, Any]]:
@@ -611,7 +607,7 @@ def specs(workspace: Workspace, settings: TerminalSettings) -> list[ToolSpec[Any
         command = display_command(arguments.program, list(arguments.args))
         return ActionDescription(
             operation=f"Run: {command}",
-            consequences="The program runs on this PC with your own user rights. It is not "
+            consequences="The program runs on this Mac with your own user rights. It is not "
             "limited to the workspace: it can read, change, or delete any of your files, use "
             "the network, and start other programs (they are stopped when it ends). It is "
             f"stopped after {arguments.timeout_seconds} seconds.",

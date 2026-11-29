@@ -499,9 +499,9 @@ def test_links_are_still_refused(registry: ToolRegistry, workspace: Path, tmp_pa
     (outside / "secret.txt").write_bytes(b"outside\n")
     link_directory(workspace / "link", outside)
 
-    with pytest.raises(WorkspaceError, match="symlink or junction"):
+    with pytest.raises(WorkspaceError, match="symlink"):
         registry.invoke("read_file", {"path": "link/secret.txt"})
-    with pytest.raises(WorkspaceError, match="symlink or junction"):
+    with pytest.raises(WorkspaceError, match="symlink"):
         registry.invoke("write_file", {"path": "link/new.txt", "content": "x"})
     assert not (outside / "new.txt").exists()
 

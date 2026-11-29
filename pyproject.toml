@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "universal-ai-tools"
 dynamic = ["version"]
-description = "Local execution service that gives Claude Desktop and Claude Code secure, approved access to your PC over the Model Context Protocol."
+description = "Local execution service that gives Claude Desktop and Claude Code secure, approved access to your Mac over the Model Context Protocol."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -15,16 +15,20 @@ classifiers = [
     "Development Status :: 2 - Pre-Alpha",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.13",
-    "Operating System :: Microsoft :: Windows",
-    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS :: MacOS X",
     "Typing :: Typed",
 ]
 dependencies = [
     "mcp>=2.3,<3",
     "pydantic>=2.12,<3",
-    # Windows UI Automation (desktop/uia.py): COM wrappers generated from Windows' own type
-    # library. Pure Python; used only when the screen tools are enabled.
-    "comtypes>=1.4,<2; sys_platform == 'win32'",
+    # Apple's frameworks for the screen, input, and app tools (desktop/macos.py, launch.py):
+    # Quartz (windows, screenshots, events), ApplicationServices (Accessibility), Cocoa
+    # (AppKit: apps, the banner), Security (code signatures). Imported only when the screen
+    # or input tools are enabled.
+    "pyobjc-framework-Quartz>=12,<14",
+    "pyobjc-framework-ApplicationServices>=12,<14",
+    "pyobjc-framework-Cocoa>=12,<14",
+    "pyobjc-framework-Security>=12,<14",
 ]
 
 [project.optional-dependencies]
@@ -75,7 +79,11 @@ files = ["src", "tests"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-# comtypes has no type information; desktop/uia.py treats its objects as Any.
-module = ["comtypes", "comtypes.*"]
+# PyObjC has no type information; desktop/macos.py and launch.py treat its objects as Any.
+module = [
+    "objc", "objc.*", "Quartz", "Quartz.*", "AppKit", "AppKit.*", "Foundation", "Foundation.*",
+    "ApplicationServices", "ApplicationServices.*", "HIServices", "HIServices.*",
+    "Security", "Security.*", "CoreFoundation", "CoreFoundation.*", "PyObjCTools", "PyObjCTools.*",
+]
 ignore_missing_imports = true
 follow_imports = "skip"

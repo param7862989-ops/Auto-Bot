@@ -50,7 +50,7 @@ STOP = "desktop/stop.py"
 GRANTS = "desktop/grants.py"
 LAUNCH = "desktop/launch.py"
 SANDBOX = "sandbox.py"
-ALL_PLATFORMS = ("win32", "linux")
+ALL_PLATFORMS = ("darwin",)
 TIMEOUT_SECONDS = 120
 
 KILLED_BY_ASSERTION = "killed by assertion"
@@ -72,7 +72,7 @@ POLICY_TESTS = ("tests/test_policy.py",)
 FILESYSTEM_TESTS = ("tests/test_policy.py", "tests/test_filesystem.py")
 RACE_TESTS = (
     "tests/test_races.py::test_concurrent_parent_replacement_never_escapes",
-    "tests/test_races.py::test_concurrent_parent_replacement_is_blocked_by_the_listing_alone",
+    "tests/test_races.py::test_concurrent_file_symlink_substitution_never_escapes",
 )
 REGISTRY_TESTS = ("tests/test_registry.py",)
 SURFACE_TESTS = ("tests/test_mcp_surface.py", "tests/test_server.py")
@@ -93,6 +93,8 @@ READING_TESTS = ("tests/test_desktop_reading.py",)
 SANDBOX_TESTS = ("tests/test_sandbox.py",)
 REVIEW_TESTS = ("tests/test_review_fixes.py",)
 GUARD_SETUP_TESTS = ("tests/test_setup.py",)
+
+DESKTOP_READING_TESTS = ("tests/test_desktop_reading.py",)
 
 
 @dataclass(frozen=True)
@@ -352,107 +354,45 @@ MUTANTS: list[Mutant] = [
         "            return\n",
     ),
     Mutant(
-        "directory real path is not checked",
-        WORKSPACE,
-        "            if real is not None:\n"
-        "                self._require_allowed(real, relative, Operation.LIST)\n",
-        "",
-        platforms=("win32",),
-    ),
-    Mutant(
-        "parent real path is not checked before creating",
-        WORKSPACE,
-        "        if real_parent is not None:\n"
-        "            # The real path also catches aliases such as the 8.3 short name GIT~1 for "
-        ".git.\n"
-        "            self._require_allowed(os.path.join(real_parent, name), relative, "
-        "Operation.CREATE)\n",
-        "",
-        platforms=("win32",),
-    ),
-    Mutant(
         "created file location is not checked",
         WORKSPACE,
         "if real_parent is not None and Path(real) != Path(real_parent) / name:",
         "if False:",
-        platforms=("linux",),
     ),
     Mutant(
-        "file open follows symlinks (POSIX)",
+        "file open follows symlinks",
         WORKSPACE,
-        "        | os.O_NOFOLLOW\n        # Never block",
-        "        # Never block",
-        platforms=("linux",),
+        "    | os.O_NOFOLLOW\n    # Never block",
+        "    # Never block",
     ),
     Mutant(
-        "file open can block on a FIFO (POSIX)",
+        "file open can block on a FIFO",
         WORKSPACE,
-        "        | os.O_NONBLOCK\n",
+        "    | os.O_NONBLOCK\n",
         "",
-        platforms=("linux",),
     ),
     Mutant(
-        "directory walk follows symlinks and skips the identity check (POSIX)",
+        "directory walk follows symlinks and skips the identity check",
         WORKSPACE,
-        "    _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW\n",
-        "    _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY\n",
-        platforms=("linux",),
+        "_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW\n",
+        "_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY\n",
         also=(("if not os.path.samestat(os.fstat(fd), st):", "if False:"),),
     ),
     Mutant(
-        "directory link is not inspected (POSIX)",
+        "directory link is not inspected",
         WORKSPACE,
-        "            st = self.lstat(name)\n"
-        "            if is_link(st):\n"
-        '                raise LinkRefusedError(f"refusing to follow symlink or junction: '
+        "        st = self.lstat(name)\n"
+        "        if is_link(st):\n"
+        '            raise LinkRefusedError(f"refusing to follow symlink: '
         "'{prefix}'\")\n",
-        "            st = self.lstat(name)\n",
-        platforms=("linux",),
+        "        st = self.lstat(name)\n",
     ),
     Mutant(
-        "directory link is not inspected (Windows)",
+        "concurrent attacker reaches a walk that follows links",
         WORKSPACE,
-        "                if _is_redirect(info.attributes, info.reparse_tag):\n"
-        '                    raise LinkRefusedError(f"refusing to follow symlink or junction: '
-        "'{prefix}'\")\n",
-        "",
-        platforms=("win32",),
-    ),
-    Mutant(
-        "file redirect is not inspected (Windows)",
-        WORKSPACE,
-        "            if _is_redirect(info.attributes, info.reparse_tag):\n"
-        '                raise OSError(errno.ELOOP, "refusing to follow a link")\n',
-        "",
-        platforms=("win32",),
-    ),
-    Mutant(
-        "file open follows reparse points (Windows)",
-        WORKSPACE,
-        "            _OPEN_EXISTING,\n"
-        "            _FILE_FLAG_OPEN_REPARSE_POINT,\n"
-        "        )\n"
-        "        try:\n"
-        "            info = _attributes_of(handle)\n"
-        "            if _is_redirect(info.attributes, info.reparse_tag):\n"
-        '                raise OSError(errno.ELOOP, "refusing to follow a link")\n',
-        "            _OPEN_EXISTING,\n"
-        "            0,\n"
-        "        )\n"
-        "        try:\n"
-        "            info = _attributes_of(handle)\n"
-        "            if _is_redirect(info.attributes, info.reparse_tag):\n"
-        '                raise OSError(errno.ELOOP, "refusing to follow a link")\n',
-        platforms=("win32",),
-        needs_symlinks=True,
-    ),
-    Mutant(
-        "concurrent attacker reaches a walk that follows links (POSIX)",
-        WORKSPACE,
-        "    _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW\n",
-        "    _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY\n",
+        "_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW\n",
+        "_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY\n",
         RACE_TESTS,
-        platforms=("linux",),
         also=(
             ("if not os.path.samestat(os.fstat(fd), st):", "if False:"),
             (
@@ -468,58 +408,18 @@ MUTANTS: list[Mutant] = [
         ),
     ),
     Mutant(
-        "concurrent attacker reaches unpinned directories (Windows)",
+        "descriptor is not released",
         WORKSPACE,
-        "            _FILE_LIST_DIRECTORY | _FILE_READ_ATTRIBUTES | _SYNCHRONIZE,\n",
-        "            _FILE_READ_ATTRIBUTES | _SYNCHRONIZE,\n",
-        RACE_TESTS,
-        platforms=("win32",),
-    ),
-    Mutant(
-        "handles do not pin (Windows)",
-        WORKSPACE,
-        "            _FILE_LIST_DIRECTORY | _FILE_READ_ATTRIBUTES | _SYNCHRONIZE,\n",
-        "            _FILE_READ_ATTRIBUTES | _SYNCHRONIZE,\n",
-        platforms=("win32",),
-    ),
-    Mutant(
-        "directory handles allow deletion (Windows)",
-        WORKSPACE,
-        "_SYNCHRONIZE,\n            _FILE_SHARE_READ_WRITE,\n",
-        "_SYNCHRONIZE,\n            _FILE_SHARE_READ_WRITE | 0x4,\n",
-        platforms=("win32",),
-    ),
-    Mutant(
-        "handles are not released (Windows)",
-        WORKSPACE,
-        "            while self._handles:\n                _close_handle(self._handles.pop())\n",
-        "            self._handles.clear()\n",
-        platforms=("win32",),
-    ),
-    Mutant(
-        "descriptor is not released (POSIX)",
-        WORKSPACE,
-        "        def close(self) -> None:\n            os.close(self.fd)\n\n"
-        "    def _open_root(root: Path)",
-        "        def close(self) -> None:\n            pass\n\n    def _open_root(root: Path)",
-        platforms=("linux",),
-    ),
-    Mutant(
-        "listing goes by path (POSIX)",
-        WORKSPACE,
-        "        with os.scandir(directory.fd) as iterator:\n",
-        "        with os.scandir(os.readlink(f'/proc/self/fd/{directory.fd}').replace("
-        "'/sub', '/sub', 1).removesuffix('-real')) as iterator:\n",
-        platforms=("linux",),
+        "    def close(self) -> None:\n        os.close(self.fd)\n\n\ndef _open_root(root: Path)",
+        "    def close(self) -> None:\n        pass\n\n\ndef _open_root(root: Path)",
     ),
     Mutant(
         "symlink loop error is not reported as a link",
         WORKSPACE,
         "    if exc.errno == errno.ELOOP:\n"
-        '        return LinkRefusedError(f"refusing to follow symlink or junction: '
+        '        return LinkRefusedError(f"refusing to follow symlink: '
         "'{relative}'\")\n",
         "",
-        platforms=("linux",),
     ),
     # Limits.
     Mutant(
@@ -536,7 +436,6 @@ MUTANTS: list[Mutant] = [
         "    except UnicodeEncodeError:\n"
         '        raise InvalidPathError("path is not valid text for this filesystem") from None\n',
         "",
-        platforms=("linux",),
     ),
     Mutant(
         "read ignores the size limit while reading",
@@ -950,14 +849,6 @@ MUTANTS: list[Mutant] = [
         TERMINAL_TESTS,
     ),
     Mutant(
-        "children outlive the command",
-        TERMINAL,
-        "            _kernel32.TerminateJobObject(job, 1)\n            _kernel32.CloseHandle(job)\n",
-        "            pass\n",
-        TERMINAL_TESTS,
-        platforms=("win32",),
-    ),
-    Mutant(
         "the time limit is not enforced",
         TERMINAL,
         "                if time.monotonic() - started > timeout:\n",
@@ -980,31 +871,6 @@ MUTANTS: list[Mutant] = [
         FILE_ACTION_TESTS,
     ),
     Mutant(
-        "edits follow the MODIFY policy only lexically",
-        WORKSPACE,
-        "            old = self._read_in(parent, target, max_read_bytes, Operation.MODIFY)\n",
-        "            old = self._read_in(parent, target, max_read_bytes, Operation.READ)\n",
-        FILE_ACTION_TESTS,
-        platforms=("win32",),
-        # The temporary file's real-path check under CREATE is the second layer: with only
-        # the first removed, the edit is still refused there.
-        also=(
-            (
-                "            # The real path also catches aliases such as the 8.3 short name GIT~1 for .git.\n"
-                "            self._require_allowed(os.path.join(real_parent, name), relative, Operation.CREATE)\n",
-                "            pass\n",
-            ),
-        ),
-    ),
-    Mutant(
-        "moves overwrite",
-        WORKSPACE,
-        "                    self._require_new(destination_parent, destination_parts[-1], destination)\n",
-        "",
-        FILE_ACTION_TESTS,
-        platforms=("linux",),
-    ),
-    Mutant(
         "a directory can be moved into itself",
         WORKSPACE,
         "        if _inside(destination_parts, source_parts):\n",
@@ -1014,7 +880,7 @@ MUTANTS: list[Mutant] = [
     Mutant(
         "a link can be moved",
         WORKSPACE,
-        "            if is_link(st):\n                raise LinkRefusedError(f\"refusing to move a symlink or junction: '{source}'\")\n",
+        "            if is_link(st):\n                raise LinkRefusedError(f\"refusing to move a symlink: '{source}'\")\n",
         "",
         FILE_ACTION_TESTS,
     ),
@@ -1029,7 +895,7 @@ MUTANTS: list[Mutant] = [
     Mutant(
         "protected programs receive input",
         DESKTOP,
-        "        if process in PROTECTED_PROCESSES:\n",
+        "        if process in PROTECTED_PROCESSES or process.startswith(PROTECTED_PREFIXES):\n",
         "        if False:\n",
         DESKTOP_TESTS,
     ),
@@ -1216,15 +1082,6 @@ MUTANTS: list[Mutant] = [
         "        if entry is not None:\n            raise ProtectedPathError(\n",
         "        if False:\n            raise ProtectedPathError(\n",
         SELF_MODIFICATION_TESTS,
-    ),
-    Mutant(
-        "protected locations are checked only lexically",
-        WORKSPACE,
-        "        if operation in _CHANGING:\n            self._require_unprotected(real, relative)\n",
-        "",
-        SELF_MODIFICATION_TESTS,
-        # The 8.3 short-name test reaches the real-path layer; it needs Windows.
-        platforms=("win32",),
     ),
     Mutant(
         "a new file in protected code is checked by neither layer",
@@ -1432,14 +1289,6 @@ MUTANTS: list[Mutant] = [
         "                for location in []:\n",
         SELF_MODIFICATION_TESTS,
     ),
-    Mutant(
-        "autostart folders are writable",
-        TRUSTED,
-        "        for path in autostart_paths():\n            _add(found, path, AUTOSTART)\n",
-        "",
-        SELF_MODIFICATION_TESTS,
-        platforms=("win32",),
-    ),
     # Stage 3: the Claude Code guard.
     Mutant(
         "guard: the protected set is not checked",
@@ -1496,30 +1345,6 @@ MUTANTS: list[Mutant] = [
         "for name in HOME_SHELL_FILES))",
         "for name in ()))",
         GUARD_TESTS,
-    ),
-    Mutant(
-        "guard: alternate data streams are allowed",
-        GUARD,
-        '        if ":" in real[2:]:\n',
-        "        if False:\n",
-        GUARD_TESTS,
-        platforms=("win32",),
-    ),
-    Mutant(
-        "guard: network and device paths are allowed",
-        GUARD,
-        '        if real.startswith("\\\\\\\\"):\n',
-        "        if False:\n",
-        GUARD_TESTS,
-        platforms=("win32",),
-    ),
-    Mutant(
-        "guard: names ending in a dot or space are allowed",
-        GUARD,
-        '        if not reading and any(part != part.rstrip(". ") for part in parts):\n',
-        "        if False:\n",
-        GUARD_TESTS,
-        platforms=("win32",),
     ),
     Mutant(
         "guard: commands are not asked",
@@ -1654,7 +1479,6 @@ MUTANTS: list[Mutant] = [
         "                _copy_mode(parent, temporary, stat.S_IMODE(st.st_mode))\n",
         "",
         REVIEW_TESTS,
-        platforms=("linux",),
     ),
     Mutant(
         "review: an in-place change during an edit is overwritten",
@@ -1758,8 +1582,8 @@ MUTANTS: list[Mutant] = [
     Mutant(
         "sandbox: server settings reach docker",
         SANDBOX,
-        "    return {k: v for k, v in os.environ.items() if not k.startswith(ENV_PREFIX)}\n",
-        "    return dict(os.environ)\n",
+        "    environment = {k: v for k, v in os.environ.items() if not k.startswith(ENV_PREFIX)}\n",
+        "    environment = dict(os.environ)\n",
         SANDBOX_TESTS,
     ),
     Mutant(
@@ -1799,34 +1623,6 @@ MUTANTS: list[Mutant] = [
         ("tests/test_save_screenshot.py",),
     ),
     # Step 3: launching, reading, waiting.
-    Mutant(
-        "launch: dangerous programs are launched",
-        LAUNCH,
-        "    if name in REFUSED_PROGRAMS:\n",
-        "    if False:\n",
-        READING_TESTS,
-    ),
-    Mutant(
-        "launch: any name is accepted",
-        LAUNCH,
-        "    if not _NAME.fullmatch(name):\n",
-        "    if False:\n",
-        READING_TESTS,
-    ),
-    Mutant(
-        "launch: programs outside trusted folders are launched",
-        LAUNCH,
-        " and candidate.name.casefold() == name and _within(candidate, roots):\n",
-        " and candidate.name.casefold() == name:\n",
-        READING_TESTS,
-    ),
-    Mutant(
-        "launch: an App Paths entry may name another program",
-        LAUNCH,
-        "candidate.is_file() and candidate.name.casefold() == name and _within(",
-        "candidate.is_file() and _within(",
-        READING_TESTS,
-    ),
     Mutant(
         "launch: unlisted programs are launched",
         DESKTOP,
@@ -1989,55 +1785,295 @@ MUTANTS: list[Mutant] = [
         "        # Stopping ends every grant; resuming does not bring one back.\n        pass\n",
         GRANT_TESTS,
     ),
+    # Phase 1 (H2): GUI automation through Claude Code's own Bash.
+    Mutant(
+        "gui guard: GUI automation passes when commands are left to Claude",
+        "guard.py",
+        '        if gui.gui:\n            return _ask("this command controls the Mac directly."',
+        '        if False:\n            return _ask("this command controls the Mac directly."',
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui guard: a command it cannot analyse passes",
+        "guard.py",
+        "        if gui.uncertain:\n",
+        "        if False:\n",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui guard: a failing analysis counts as clean",
+        "guard.py",
+        '            gui = gui_commands.Scan(uncertain=[f"analysing it failed ({type(exc).__name__})"])\n',
+        "            gui = gui_commands.Scan()\n",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: the text is not searched",
+        "gui_commands.py",
+        "    _scan_text(command, found)\n    if powershell:\n",
+        "    if powershell:\n",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: quotes and backslashes hide a program",
+        "gui_commands.py",
+        '    for char in "\'\\"\\\\":\n',
+        '    for char in "":\n',
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: case hides a program",
+        "gui_commands.py",
+        "    return text.casefold()\n",
+        "    return text\n",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: wrappers are not unwrapped",
+        "gui_commands.py",
+        "            words = _unwrap(name, words[1:])\n            continue\n",
+        "            return\n",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: sh -c is not read",
+        "gui_commands.py",
+        "                _scan_shell(args[index + 1], cwd, found, depth=depth + 1)\n",
+        "                pass\n",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: eval is not read",
+        "gui_commands.py",
+        '            _scan_shell(" ".join(words[1:]), cwd, found, depth=depth + 1)\n',
+        "            pass\n",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: substitutions are ignored",
+        "gui_commands.py",
+        '            if char == "`" or (pair == "$(" and text[index : index + 3] != "$(("):\n',
+        "            if False:\n",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: substitutions in here-documents are ignored",
+        "gui_commands.py",
+        "            if not quote:\n",
+        "            if False:\n",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: code from a pipe counts as clean",
+        "gui_commands.py",
+        '    found.add_uncertain("a shell or interpreter reads code from a pipe or the terminal")\n',
+        "    return\n",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: a program chosen at run time counts as clean",
+        "gui_commands.py",
+        '        if any(char in word for char in "$`*?["):\n',
+        "        if False:\n",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: scripts are not read",
+        "gui_commands.py",
+        '    _scan_text(head.decode("utf-8", "replace"), found)\n',
+        "    pass\n",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: an unreadable script counts as clean",
+        "gui_commands.py",
+        '        found.add_uncertain(f"the script {raw!r} cannot be read")\n',
+        "        pass\n",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: an unparsable command counts as clean",
+        "gui_commands.py",
+        '        found.add_uncertain("the command cannot be parsed (unbalanced quotes)")\n',
+        "        pass\n",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: PowerShell counts as parsed",
+        "gui_commands.py",
+        '        found.add_uncertain("PowerShell commands are not parsed")\n',
+        "        pass\n",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: screencapture is not a GUI program",
+        "gui_commands.py",
+        '    "screencapture": "screencapture takes screenshots",\n',
+        "",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: open is not a GUI program",
+        "gui_commands.py",
+        '    "open": "open opens apps, documents, and web pages",\n',
+        "",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    Mutant(
+        "gui scan: GUI APIs are not searched",
+        "gui_commands.py",
+        "    for api in GUI_APIS:\n        if api in flat:\n",
+        "    for api in GUI_APIS:\n        if False:\n",
+        ("tests/test_gui_commands.py", "tests/test_guard.py"),
+    ),
+    # Phase 1 (H1): sensitive apps.
+    Mutant(
+        "sensitive: a grant covers commits in a sensitive app",
+        "desktop/tools.py",
+        "        if self.is_sensitive(window.process_name) and (\n            arguments is None or",
+        "        if False and (\n            arguments is None or",
+        ("tests/test_sensitive_apps.py",),
+    ),
+    Mutant(
+        "sensitive: a grant covers a sensitive app when the call is unknown",
+        "desktop/tools.py",
+        "            arguments is None or consequential(tool, _input_facts(tool, arguments))\n",
+        "            arguments is not None and consequential(tool, _input_facts(tool, arguments))\n",
+        ("tests/test_sensitive_apps.py",),
+    ),
+    Mutant(
+        "sensitive: long grants for sensitive apps are allowed",
+        "desktop/tools.py",
+        "        if sensitive and arguments.minutes > SENSITIVE_GRANT_MINUTES:\n",
+        "        if False:\n",
+        ("tests/test_sensitive_apps.py",),
+    ),
+    Mutant(
+        "sensitive: an unknown window counts as not sensitive",
+        "desktop/tools.py",
+        "        if window is None:\n            return True\n        return self.is_sensitive(",
+        "        if window is None:\n            return False\n        return self.is_sensitive(",
+        ("tests/test_sensitive_apps.py",),
+    ),
+    Mutant(
+        "sensitive: the session check is not wired to input tools",
+        "desktop/tools.py",
+        "            ask_each_time=lambda a: desktop.needs_own_approval(name, a),\n",
+        "            ask_each_time=None,\n",
+        ("tests/test_sensitive_apps.py",),
+    ),
+    Mutant(
+        "sensitive: a session approval covers commits",
+        "gate.py",
+        '        if policy == "once_per_session" and self._ask_each_time(spec, validated):\n',
+        "        if False:\n",
+        ("tests/test_sensitive_apps.py",),
+    ),
+    Mutant(
+        "sensitive: a failing session check counts as covered",
+        "gate.py",
+        "            logger.exception(\"checking whether '%s' must be asked failed; asking\", spec.name)\n            return True\n",
+        "            logger.exception(\"checking whether '%s' must be asked failed; asking\", spec.name)\n            return False\n",
+        ("tests/test_sensitive_apps.py",),
+    ),
+    Mutant(
+        "sensitive: Enter in typed text is covered",
+        "desktop/sensitive.py",
+        '        return not isinstance(text, str) or "\\n" in text or "\\r" in text\n',
+        "        return not isinstance(text, str)\n",
+        ("tests/test_sensitive_apps.py",),
+    ),
+    Mutant(
+        "sensitive: Enter and Space are covered keys",
+        "desktop/sensitive.py",
+        '        "tab", "shift", "up",',
+        '        "enter", "space", "cmd", "tab", "shift", "up",',
+        ("tests/test_sensitive_apps.py",),
+    ),
+    Mutant(
+        "sensitive: pressing any control by name is covered",
+        "desktop/sensitive.py",
+        '        return facts.get("action") != "focus"\n',
+        "        return False\n",
+        ("tests/test_sensitive_apps.py",),
+    ),
+    Mutant(
+        "sensitive: clicks and unknown tools are covered",
+        "desktop/sensitive.py",
+        "    return True  # click, and any tool this version does not know\n",
+        "    return False\n",
+        ("tests/test_sensitive_apps.py",),
+    ),
+    Mutant(
+        "sensitive: Chrome is not sensitive",
+        "desktop/sensitive.py",
+        '    "com.google.chrome",  # Chrome, its channels, and its web-app shims (Gmail, ...)\n',
+        "",
+        ("tests/test_sensitive_apps.py",),
+    ),
+    Mutant(
+        "sensitive: mail is not sensitive",
+        "desktop/sensitive.py",
+        '        "com.apple.mail", ',
+        "        ",
+        ("tests/test_sensitive_apps.py",),
+    ),
+    Mutant(
+        "sensitive: the user's sensitive apps are ignored",
+        "desktop/sensitive.py",
+        "    return name in {item.strip().casefold() for item in extra}\n",
+        "    return False\n",
+        ("tests/test_sensitive_apps.py",),
+    ),
+    Mutant(
+        "sensitive: KeePassXC is not protected",
+        "desktop/tools.py",
+        '"org.keepassxc.keepassxc", ',
+        "",
+        ("tests/test_sensitive_apps.py",),
+    ),
     # Stage 4: the emergency stop and controls by name.
     Mutant(
         "stop: a latched stop is ignored",
         DESKTOP,
-        '        """Refuse if input is stopped, or stop it now if the pointer is in a corner."""\n'
+        '        """Refuse if input is stopped, or if the stop hotkey is not working."""\n'
         "        if self.stop.reason() is not None:\n            raise InputRefused(self.stop.message())\n",
-        '        """Refuse if input is stopped, or stop it now if the pointer is in a corner."""\n',
+        '        """Refuse if input is stopped, or if the stop hotkey is not working."""\n',
         CONTROL_TESTS,
     ),
     Mutant(
-        "stop: the corner is not checked before input",
+        "stop: input runs without a working hotkey",
         DESKTOP,
-        "        x, y = self._backend.cursor_position()\n        if in_corner(x, y, self._backend.primary_screen()):\n",
-        "        x, y = self._backend.cursor_position()\n        if False:\n",
+        "        if not self._backend.stop_hotkey_ready():\n",
+        "        if False:\n",
         CONTROL_TESTS,
+    ),
+    Mutant(
+        "stop: typing ignores a stop pressed while it types",
+        DESKTOP,
+        "                if self.stop.reason() is not None:\n                    why.append(",
+        "                if False:\n                    why.append(",
+        CONTROL_TESTS,
+    ),
+    Mutant(
+        "banner: the hotkey counts as held before the helper says so",
+        "desktop/banner.py",
+        "        return self._held.wait(timeout)\n",
+        "        return True\n",
+        ("tests/test_banner_ax.py",),
+    ),
+    Mutant(
+        "banner: a helper that has gone still counts as holding the hotkey",
+        "desktop/banner.py",
+        "            # The helper has gone, and the hotkey with it: input is refused from now on.\n            self._held.clear()\n",
+        "            # The helper has gone, and the hotkey with it: input is refused from now on.\n",
+        ("tests/test_banner_ax.py",),
     ),
     Mutant(
         "stop: targets skip the stop check",
         DESKTOP,
         "        self.check_stop()\n",
         "",
-        CONTROL_TESTS,
-    ),
-    Mutant(
-        "stop: clicks into a corner are allowed",
-        DESKTOP,
-        "    def _refuse_corner(self, x: int, y: int) -> None:\n        if in_corner(",
-        "    def _refuse_corner(self, x: int, y: int) -> None:\n        if False and in_corner(",
-        CONTROL_TESTS,
-    ),
-    Mutant(
-        "stop: typing ignores the user's mouse",
-        DESKTOP,
-        "                elif max(abs(x - start[0]), abs(y - start[1])) > POINTER_TOLERANCE:\n",
-        "                elif False:\n",
-        CONTROL_TESTS,
-    ),
-    Mutant(
-        "stop: typing ignores the corner",
-        DESKTOP,
-        "                if in_corner(x, y, self._backend.primary_screen()):\n",
-        "                if False:\n",
-        CONTROL_TESTS,
-    ),
-    Mutant(
-        "stop: edges count as corners",
-        STOP,
-        "    return (near_left or near_right) and (near_top or near_bottom)\n",
-        "    return (near_left or near_right) or (near_top or near_bottom)\n",
         CONTROL_TESTS,
     ),
     Mutant(
@@ -2116,6 +2152,223 @@ MUTANTS: list[Mutant] = [
         '                    "characters": len(a.value),\n',
         '                    "value": a.value,\n',
         CONTROL_TESTS,
+    ),
+    # macOS.
+    Mutant(
+        "the real path fails open",
+        WORKSPACE,
+        "        raise WorkspaceError(\n"
+        '            "cannot verify the location of an open file or directory; refusing access"\n'
+        "        ) from None\n",
+        '        return ""\n',
+    ),
+    Mutant(
+        "moves overwrite",
+        WORKSPACE,
+        "_RENAME_EXCL = 0x00000004\n",
+        "_RENAME_EXCL = 0\n",
+        FILE_ACTION_TESTS,
+        also=(
+            (
+                "                    self._require_new(\n"
+                "                        destination_parent,\n"
+                "                        destination_parts[-1],\n"
+                "                        destination,\n"
+                "                        same_as=st if _case_only(source_parts, destination_parts) else None,\n"
+                "                    )\n",
+                "",
+            ),
+        ),
+    ),
+    Mutant(
+        "protected paths compare by case",
+        "trusted.py",
+        '    return unicodedata.normalize("NFD", text).casefold()\n',
+        "    return text\n",
+        ("tests/test_guard.py", "tests/test_self_modification.py", "tests/test_macos.py"),
+    ),
+    Mutant(
+        "protected paths ignore Unicode normalization differences only by case",
+        "trusted.py",
+        '    return unicodedata.normalize("NFD", text).casefold()\n',
+        "    return text.casefold()\n",
+        ("tests/test_guard.py", "tests/test_macos.py"),
+    ),
+    Mutant(
+        "children outlive the command",
+        TERMINAL,
+        "        os.killpg(process.pid, signal.SIGKILL)\n    descendants.kill()\n",
+        "        pass\n",
+        TERMINAL_TESTS,
+    ),
+    Mutant(
+        "a descendant that leaves the group survives",
+        TERMINAL,
+        "        os.killpg(process.pid, signal.SIGKILL)\n    descendants.kill()\n",
+        "        os.killpg(process.pid, signal.SIGKILL)\n",
+        TERMINAL_TESTS,
+    ),
+    Mutant(
+        "a reused process id is killed",
+        TERMINAL,
+        "            if _start_time(pid) == started:\n",
+        "            if True:\n",
+        ("tests/test_macos.py",),
+    ),
+    Mutant(
+        "a script's shell interpreter is allowed",
+        TERMINAL,
+        "        _refuse_blocked({_program_name(Path(interpreter))})\n",
+        "        pass\n",
+        TERMINAL_TESTS,
+    ),
+    Mutant(
+        "any file is accepted as a program",
+        TERMINAL,
+        '    if not head.startswith(b"#!"):\n',
+        "    if False:\n",
+        TERMINAL_TESTS,
+    ),
+    Mutant(
+        "a symlinked program is named after its target",
+        TERMINAL,
+        "    name = _program_name(found)\n",
+        "    name = _program_name(real)\n",
+        TERMINAL_TESTS,
+    ),
+    Mutant(
+        "the default button approves",
+        APPROVAL,
+        "    if response == _ALTERNATE_RESPONSE:\n",
+        "    if response in (_ALTERNATE_RESPONSE, _DEFAULT_RESPONSE):\n",
+        ("tests/test_macos.py",),
+    ),
+    Mutant(
+        "a late answer after withdrawal approves",
+        APPROVAL,
+        "    if received != 0 or closed:\n",
+        "    if received != 0:\n",
+        ("tests/test_macos.py",),
+    ),
+    Mutant(
+        "a released dialog can still be cancelled",
+        APPROVAL,
+        "        with self._lock:\n            self._cancel = None\n",
+        "        pass\n",
+        ("tests/test_macos.py",),
+    ),
+    Mutant(
+        "launch: dangerous apps are launched",
+        LAUNCH,
+        "    if bundle_id in REFUSED_BUNDLES:\n",
+        "    if False:\n",
+        DESKTOP_READING_TESTS,
+    ),
+    Mutant(
+        "launch: any name is accepted",
+        LAUNCH,
+        "    if len(bundle_id) > 255 or not _BUNDLE.fullmatch(bundle_id):\n",
+        "    if False:\n",
+        DESKTOP_READING_TESTS,
+    ),
+    Mutant(
+        "launch: apps outside the trusted folders are launched",
+        LAUNCH,
+        "        if not _within(candidate, roots):\n",
+        "        if False:\n",
+        DESKTOP_READING_TESTS,
+    ),
+    Mutant(
+        "launch: an unsigned app is launched",
+        LAUNCH,
+        "        if not signature_trusted(candidate):\n",
+        "        if False:\n",
+        DESKTOP_READING_TESTS,
+    ),
+    Mutant(
+        "launch: an app with another identifier is launched",
+        LAUNCH,
+        "        if bundle_identifier(candidate) != bundle_id:\n",
+        "        if False:\n",
+        DESKTOP_READING_TESTS,
+    ),
+    Mutant(
+        "protected app families receive input",
+        DESKTOP,
+        "        if process in PROTECTED_PROCESSES or process.startswith(PROTECTED_PREFIXES):\n",
+        "        if process in PROTECTED_PROCESSES:\n",
+        DESKTOP_TESTS,
+    ),
+    Mutant(
+        "menus, the Dock, and overlays receive input",
+        DESKTOP,
+        '        if window.class_name != "normal":\n',
+        "        if False:\n",
+        DESKTOP_TESTS,
+    ),
+    Mutant(
+        "Spotlight can be opened",
+        DESKTOP,
+        '    frozenset({"cmd", "space"}),  # Spotlight: opens any app\n',
+        "",
+        DESKTOP_TESTS,
+    ),
+    Mutant(
+        "Fn and Globe are allowed",
+        DESKTOP,
+        '_REFUSED_KEYS = frozenset({"fn", "globe"})\n',
+        "_REFUSED_KEYS: frozenset[str] = frozenset()\n",
+        DESKTOP_TESTS,
+    ),
+    Mutant(
+        "banner: the stop hotkey is ignored",
+        "desktop/banner.py",
+        "                        self._on_hotkey()\n",
+        "                        pass\n",
+        ("tests/test_banner_ax.py",),
+    ),
+    Mutant(
+        "banner: any line mentioning the hotkey counts",
+        "desktop/banner.py",
+        "                if message == HOTKEY_MESSAGE:\n",
+        "                if HOTKEY_MESSAGE in line:\n",
+        ("tests/test_banner_ax.py",),
+    ),
+    Mutant(
+        "foreground: AppKit's cached front app is trusted",
+        "desktop/macos.py",
+        "        pid = frontmost_pid()\n",
+        "        pid = int(AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()"
+        ".processIdentifier())\n",
+        ("tests/test_macos.py",),
+    ),
+    Mutant(
+        "foreground: the topmost window counts, not the focused one",
+        "desktop/macos.py",
+        "        focused = _focused_window_frame(pid)\n",
+        "        focused = None\n",
+        ("tests/test_macos.py",),
+    ),
+    Mutant(
+        "permissions: the helper inside an app is named instead of the app",
+        "desktop/macos.py",
+        '    marker = executable.find(".app/")\n',
+        '    marker = executable.rfind(".app/")\n',
+        ("tests/test_macos.py",),
+    ),
+    Mutant(
+        "permissions: macOS is asked again on every call",
+        "desktop/macos.py",
+        "        _asked.add(permission)\n",
+        "        pass\n",
+        ("tests/test_macos.py",),
+    ),
+    Mutant(
+        "permissions: a missing permission is not refused",
+        "desktop/macos.py",
+        "    raise OSError(permission_missing(permission, host_app()))\n",
+        "    return\n",
+        ("tests/test_macos.py",),
     ),
 ]
 

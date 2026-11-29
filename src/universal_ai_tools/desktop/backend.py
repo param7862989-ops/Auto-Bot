@@ -37,7 +37,8 @@ class WindowInfo:
     window_id: int
     title: str
     process_name: str
-    """The executable's file name, lower case, e.g. ``notepad.exe``; empty if unknown."""
+    """The app's bundle identifier, lower case, e.g. ``com.apple.textedit`` (a process name
+    if it has none); empty if unknown."""
     pid: int
     rect: Rect
     minimized: bool
@@ -58,7 +59,7 @@ ElementAction = Literal["invoke", "toggle", "select", "expand", "collapse", "set
 
 @dataclass(frozen=True)
 class ElementInfo:
-    """One control of a window, as UI Automation reports it. All text is untrusted."""
+    """One control of a window, as the Accessibility API reports it. All text is untrusted."""
 
     handle: int
     """The backend's reference to the live element, valid until forgotten."""
@@ -147,14 +148,14 @@ class DesktopBackend(Protocol):
         ...
 
     def primary_screen(self) -> Rect:
-        """The primary monitor, whose corners are the emergency stop."""
+        """The primary monitor."""
         ...
 
     def inspect_window(self, window_id: int, limit: int) -> tuple[list[ElementInfo], bool]:
-        """The window's controls (UI Automation control view), and whether there were more.
+        """The window's controls (the Accessibility tree), and whether there were more.
 
         Raises:
-            OSError: If UI Automation is unavailable or the application does not answer.
+            OSError: If Accessibility is not allowed or the application does not answer.
         """
         ...
 
@@ -189,11 +190,16 @@ class DesktopBackend(Protocol):
         ...
 
     def focused_text(self) -> str | None:
-        """The text of the focused control (UI Automation value), or None if it has none,
+        """The text of the focused control (its Accessibility value), or None if it has none,
         is a password field, or cannot be read. Used to check what typing produced."""
         ...
 
     def start_overlay(self, text: Callable[[], str | None], on_hotkey: Callable[[], None]) -> None:
         """Show ``text()`` in an on-screen banner while it is not None (polled about once a
-        second), and call ``on_hotkey`` when the stop hotkey is pressed. Best effort."""
+        second), and call ``on_hotkey`` when the stop hotkey is pressed."""
+        ...
+
+    def stop_hotkey_ready(self) -> bool:
+        """Whether the stop hotkey is registered and reported to this process, waiting a few
+        seconds for it after the overlay starts. Input is refused while it is not."""
         ...

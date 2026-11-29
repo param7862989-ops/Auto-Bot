@@ -34,7 +34,7 @@ def workspace(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def backend() -> FakeBackend:
-    return FakeBackend(windows={1: window(1, "notepad.exe")}, foreground=1, under_point=1)
+    return FakeBackend(windows={1: window(1, "com.apple.textedit")}, foreground=1, under_point=1)
 
 
 @pytest.fixture
@@ -59,7 +59,7 @@ def test_the_whole_screen_is_saved_at_full_size(desktop: Desktop, workspace: Pat
 def test_one_window_is_saved(desktop: Desktop, workspace: Path) -> None:
     result = desktop.save_screenshot(SaveScreenshotInput(path="shots/notepad.png", window_id=1))
     assert png_size((workspace / "shots" / "notepad.png").read_bytes()) == (800, 600)
-    assert result.window_title == "notepad.exe window"
+    assert result.window_title == "com.apple.textedit window"
 
 
 def test_an_existing_file_is_never_replaced(desktop: Desktop, workspace: Path) -> None:

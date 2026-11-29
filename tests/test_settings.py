@@ -53,14 +53,14 @@ def test_capabilities_are_read(workspace: Path, tmp_path: Path) -> None:
             "filesystem": {"write": True, "approval": "once_per_session"},
             "terminal": {"programs": ["python"]},
             "screen": {"enabled": True},
-            "input": {"enabled": True, "allowed_processes": ["notepad.exe"]},
+            "input": {"enabled": True, "allowed_processes": ["com.apple.textedit"]},
         },
     )
 
     assert config.app.enable_write_tools is True
     assert config.filesystem.approval == "once_per_session"
     assert config.terminal.programs == ("python",)
-    assert config.input.allowed_processes == ("notepad.exe",)
+    assert config.input.allowed_processes == ("com.apple.textedit",)
 
 
 @pytest.mark.parametrize(
@@ -123,7 +123,7 @@ def test_render_round_trips(workspace: Path, tmp_path: Path) -> None:
             "version": 1,
             "workspace": str(workspace),
             "terminal": {"enabled": True, "programs": ["python", "C:\\it's\\tool.exe"]},
-            "input": {"allowed_processes": ["notepad.exe"]},
+            "input": {"allowed_processes": ["com.apple.textedit"]},
         }
     )
 

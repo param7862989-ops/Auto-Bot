@@ -24,12 +24,11 @@ including a command the user approved, can edit it.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
-import sys
 import threading
-import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -132,33 +131,12 @@ def _bounded(value: object) -> object:
     return _bounded(str(value))
 
 
-if sys.platform == "win32":
-    import msvcrt
+def _acquire(fd: int) -> None:
+    fcntl.flock(fd, fcntl.LOCK_EX)
 
-    def _acquire(fd: int) -> None:
-        deadline = time.monotonic() + _LOCK_TIMEOUT_SECONDS
-        os.lseek(fd, 0, os.SEEK_SET)
-        while True:
-            try:
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                return
-            except OSError:
-                if time.monotonic() > deadline:
-                    raise
-                time.sleep(0.01)
 
-    def _release(fd: int) -> None:
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-
-else:
-    import fcntl
-
-    def _acquire(fd: int) -> None:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-
-    def _release(fd: int) -> None:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+def _release(fd: int) -> None:
+    fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def read_records(path: Path, *, limit: int = 50) -> list[dict[str, object]]:

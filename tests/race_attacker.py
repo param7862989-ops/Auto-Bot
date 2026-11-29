@@ -17,31 +17,26 @@ from pathlib import Path
 
 
 def make_directory_link(link: Path, target: Path, kind: str) -> None:
-    if sys.platform == "win32" and kind == "junction":
-        import _winapi
-
-        _winapi.CreateJunction(str(target), str(link))
-    else:
-        link.symlink_to(target, target_is_directory=True)
+    link.symlink_to(target, target_is_directory=True)
 
 
 def exchange(first: Path, second: Path) -> None:
-    """Swap two names atomically, with Linux ``renameat2(RENAME_EXCHANGE)``.
+    """Swap two names atomically, with macOS ``renameatx_np(RENAME_SWAP)``.
 
     A swap in several steps is far slower than a check-to-use window. This one has no step at
     which neither name exists, so it can land inside a window of a few instructions.
     """
-    current_directory, rename_exchange = -100, 2
+    current_directory, rename_swap = -2, 0x2  # AT_FDCWD and RENAME_SWAP on macOS
     libc = ctypes.CDLL(None, use_errno=True)
-    outcome = libc.renameat2(
+    outcome = libc.renameatx_np(
         current_directory,
         os.fsencode(first),
         current_directory,
         os.fsencode(second),
-        rename_exchange,
+        rename_swap,
     )
     if outcome != 0:
-        raise OSError(ctypes.get_errno(), "renameat2")
+        raise OSError(ctypes.get_errno(), "renameatx_np")
 
 
 def parent_steps(root: Path, outside: Path, kind: str) -> list[Callable[[], object]]:

@@ -8,7 +8,6 @@ real Windows at the end, without sending any input.
 from __future__ import annotations
 
 import json
-import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -42,7 +41,7 @@ from universal_ai_tools.tools import ToolCallError
 
 INPUT = {
     "enabled": True,
-    "allowed_processes": ["notepad.exe", "excel.exe"],
+    "allowed_processes": ["com.apple.textedit", "com.microsoft.excel"],
     "grants": True,
     "max_grant_minutes": 30,
 }
@@ -91,10 +90,10 @@ def config(state: Path, workspace: Path, **input_changes: Any) -> ServiceConfig:
 def backend() -> FakeBackend:
     return FakeBackend(
         windows={
-            1: window(1, "notepad.exe"),
-            2: window(2, "chrome.exe"),
-            3: window(3, "excel.exe"),
-            4: window(4, "claude.exe"),
+            1: window(1, "com.apple.textedit"),
+            2: window(2, "com.google.chrome"),
+            3: window(3, "com.microsoft.excel"),
+            4: window(4, "com.anthropic.claudefordesktop"),
         },
         foreground=1,
         under_point=1,
@@ -112,11 +111,11 @@ def grant(desktop: Desktop, programs: list[str], minutes: int = 10) -> str:
 
 def test_a_grant_covers_its_programs_and_the_input_tools_only(tmp_path: Path) -> None:
     store = GrantStore(tmp_path / REVOKED_FILE_NAME)
-    made = store.add(["notepad.exe"], 5, "x")
-    assert store.covering("type_text", "notepad.exe") == made
-    assert store.covering("type_text", "excel.exe") is None
-    assert store.covering("capture_screen", "notepad.exe") is None
-    assert store.covering("request_input_grant", "notepad.exe") is None
+    made = store.add(["com.apple.textedit"], 5, "x")
+    assert store.covering("type_text", "com.apple.textedit") == made
+    assert store.covering("type_text", "com.microsoft.excel") is None
+    assert store.covering("capture_screen", "com.apple.textedit") is None
+    assert store.covering("request_input_grant", "com.apple.textedit") is None
     assert store.covering("type_text", "") is None
     assert "request_input_grant" not in GRANT_TOOLS
 
@@ -124,11 +123,11 @@ def test_a_grant_covers_its_programs_and_the_input_tools_only(tmp_path: Path) ->
 def test_a_grant_expires(tmp_path: Path) -> None:
     clock = Clock()
     store = GrantStore(tmp_path / REVOKED_FILE_NAME, clock=clock, wall=clock.time)
-    store.add(["notepad.exe"], 2, "x")
+    store.add(["com.apple.textedit"], 2, "x")
     clock.advance(119)
-    assert store.covering("type_text", "notepad.exe") is not None
+    assert store.covering("type_text", "com.apple.textedit") is not None
     clock.advance(2)
-    assert store.covering("type_text", "notepad.exe") is None
+    assert store.covering("type_text", "com.apple.textedit") is None
     assert store.active() == []
 
 
@@ -137,28 +136,28 @@ def test_revoking_voids_older_grants_in_every_process(tmp_path: Path) -> None:
     path = tmp_path / REVOKED_FILE_NAME
     first = GrantStore(path, clock=clock, wall=clock.time)
     second = GrantStore(path, clock=clock, wall=clock.time)
-    first.add(["notepad.exe"], 10, "x")
-    second.add(["notepad.exe"], 10, "x")
+    first.add(["com.apple.textedit"], 10, "x")
+    second.add(["com.apple.textedit"], 10, "x")
     clock.advance(1)
     revoke_all(path, wall=clock.time)
     assert first.active() == []
     assert second.active() == []
     clock.advance(1)
-    second.add(["notepad.exe"], 10, "x")  # a new grant after the revocation counts
+    second.add(["com.apple.textedit"], 10, "x")  # a new grant after the revocation counts
     assert len(second.active()) == 1
 
 
 def test_an_unreadable_revocation_voids_everything(tmp_path: Path) -> None:
     path = tmp_path / REVOKED_FILE_NAME
     store = GrantStore(path)
-    store.add(["notepad.exe"], 10, "x")
+    store.add(["com.apple.textedit"], 10, "x")
     path.write_text("not a time", encoding="utf-8")
     assert store.active() == []
 
 
 def test_revoke_all_clears_this_process_even_without_a_file(tmp_path: Path) -> None:
     store = GrantStore(None)
-    store.add(["notepad.exe"], 10, "x")
+    store.add(["com.apple.textedit"], 10, "x")
     store.revoke_all()
     assert store.active() == []
 
@@ -172,9 +171,9 @@ def desktop(backend: FakeBackend, state: Path, workspace: Path) -> Desktop:
 
 
 def test_a_grant_covers_allowed_programs_only(backend: FakeBackend, desktop: Desktop) -> None:
-    grant_id = grant(desktop, ["Notepad.EXE"])
+    grant_id = grant(desktop, ["com.apple.TextEdit"])
     assert desktop.grant_for("type_text", 1) == grant_id
-    assert desktop.grant_for("type_text", 3) is None  # excel.exe: allowed, but not granted
+    assert desktop.grant_for("type_text", 3) is None  # Excel: allowed, but not granted
     assert desktop.grant_for("type_text", 2) is None
     assert desktop.grant_for("type_text", 99) is None
 
@@ -182,9 +181,13 @@ def test_a_grant_covers_allowed_programs_only(backend: FakeBackend, desktop: Des
 @pytest.mark.parametrize(
     ("programs", "minutes", "message"),
     [
-        (["chrome.exe"], 5, "not granted: chrome.exe"),
-        (["notepad.exe", "claude.exe"], 5, "not granted: claude.exe"),
-        (["notepad.exe"], 31, "at most 30 minutes"),
+        (["com.google.chrome"], 5, "not granted: com.google.chrome"),
+        (
+            ["com.apple.textedit", "com.anthropic.claudefordesktop"],
+            5,
+            "not granted: com.anthropic.claudefordesktop",
+        ),
+        (["com.apple.textedit"], 31, "at most 30 minutes"),
     ],
 )
 def test_grants_beyond_the_configuration_are_refused(
@@ -200,25 +203,30 @@ def test_grants_need_a_list_of_allowed_programs(
 ) -> None:
     open_desktop = Desktop(backend, config(state, workspace, allowed_processes=[]))
     with pytest.raises(ToolCallError, match="allowed_processes"):
-        grant(open_desktop, ["notepad.exe"])
+        grant(open_desktop, ["com.apple.textedit"])
 
 
 def test_a_protected_window_is_never_covered(
     backend: FakeBackend, state: Path, workspace: Path
 ) -> None:
     lenient = Desktop(
-        backend, config(state, workspace, allowed_processes=["notepad.exe", "claude.exe"])
+        backend,
+        config(
+            state,
+            workspace,
+            allowed_processes=["com.apple.textedit", "com.anthropic.claudefordesktop"],
+        ),
     )
-    with pytest.raises(ToolCallError, match=r"claude\.exe"):
-        grant(lenient, ["claude.exe"])
-    lenient.grants.add(["claude.exe"], 10, "forced past the request checks")
+    with pytest.raises(ToolCallError, match=r"com\.anthropic\.claudefordesktop"):
+        grant(lenient, ["com.anthropic.claudefordesktop"])
+    lenient.grants.add(["com.anthropic.claudefordesktop"], 10, "forced past the request checks")
     assert lenient.grant_for("type_text", 4) is None
 
 
 def test_the_hotkey_stops_input_and_ends_grants(
     backend: FakeBackend, desktop: Desktop, state: Path
 ) -> None:
-    grant(desktop, ["notepad.exe"])
+    grant(desktop, ["com.apple.textedit"])
     assert backend.hotkey is not None
     backend.hotkey()
     assert desktop.grant_for("type_text", 1) is None
@@ -227,12 +235,12 @@ def test_the_hotkey_stops_input_and_ends_grants(
     with pytest.raises(InputRefused, match="input is stopped"):
         desktop.press_keys(PressKeysInput(window_id=1, keys=["enter"]))
     with pytest.raises(InputRefused, match="input is stopped"):
-        grant(desktop, ["notepad.exe"])
+        grant(desktop, ["com.apple.textedit"])
 
 
 def test_a_stop_alone_suspends_every_grant(desktop: Desktop) -> None:
     """A stop written without revoking (an older version, or by hand) still blocks grants."""
-    grant(desktop, ["notepad.exe"])
+    grant(desktop, ["com.apple.textedit"])
     desktop.stop.trigger("test")
     assert desktop.grants.active() != []
     assert desktop.grant_for("type_text", 1) is None
@@ -247,12 +255,11 @@ def test_input_stop_from_the_cli_revokes_grants(state: Path, workspace: Path) ->
     assert (state / REVOKED_FILE_NAME).is_file()
 
 
-def test_the_corner_ends_grants_too(backend: FakeBackend, desktop: Desktop) -> None:
-    grant(desktop, ["notepad.exe"])
+def test_the_mouse_does_not_end_grants(backend: FakeBackend, desktop: Desktop) -> None:
+    grant(desktop, ["com.apple.textedit"])
     backend.cursor = (0, 0)
-    with pytest.raises(InputRefused):
-        desktop.press_keys(PressKeysInput(window_id=1, keys=["enter"]))
-    assert desktop.grants.active() == []
+    desktop.press_keys(PressKeysInput(window_id=1, keys=["enter"]))
+    assert len(desktop.grants.active()) == 1
 
 
 def test_the_banner_shows_only_while_a_grant_is_active(
@@ -260,10 +267,10 @@ def test_the_banner_shows_only_while_a_grant_is_active(
 ) -> None:
     assert backend.banner is not None
     assert backend.banner() is None
-    grant(desktop, ["notepad.exe", "excel.exe"], minutes=12)
+    grant(desktop, ["com.apple.textedit", "com.microsoft.excel"], minutes=12)
     text = backend.banner()
     assert text is not None
-    assert "excel.exe, notepad.exe" in text
+    assert "com.apple.textedit, com.microsoft.excel" in text
     assert "12 min left" in text
     assert STOP_HOTKEY in text
     desktop.grants.revoke_all()
@@ -315,7 +322,7 @@ async def test_one_approval_covers_many_actions(
     async with Client(server) as client:
         granted = await client.call_tool(
             "request_input_grant",
-            {"programs": ["notepad.exe"], "minutes": 10, "purpose": "type the letter"},
+            {"programs": ["com.apple.textedit"], "minutes": 10, "purpose": "type the letter"},
         )
         typed = [
             await client.call_tool("type_text", {"window_id": 1, "text": f"line {n}"})
@@ -326,9 +333,9 @@ async def test_one_approval_covers_many_actions(
     assert granted.is_error is False
     assert all(result.is_error is False for result in typed)
     assert other.is_error is False
-    # Asked twice: the grant, and excel.exe, which the grant does not cover.
+    # Asked twice: the grant, and Excel, which the grant does not cover.
     assert len(dialog.asked) == 2
-    assert "notepad.exe for 10 minutes" in dialog.asked[0]
+    assert "com.apple.textedit for 10 minutes" in dialog.asked[0]
     assert "type the letter" in dialog.asked[0]
     assert STOP_HOTKEY in dialog.asked[0]
     assert "excel" in dialog.asked[1]
@@ -353,7 +360,7 @@ async def test_the_grant_request_itself_is_always_asked(
     server = create_server(
         config(state, workspace, approval="once_per_session"), **dialog_server_kwargs(dialog)
     )
-    request = {"programs": ["notepad.exe"], "minutes": 5, "purpose": "x"}
+    request = {"programs": ["com.apple.textedit"], "minutes": 5, "purpose": "x"}
     async with Client(server) as client:
         await client.call_tool("request_input_grant", request)
         await client.call_tool("request_input_grant", request)
@@ -371,7 +378,8 @@ async def test_a_denied_grant_grants_nothing(
     server = create_server(config(state, workspace), **dialog_server_kwargs(dialog))
     async with Client(server) as client:
         await client.call_tool(
-            "request_input_grant", {"programs": ["notepad.exe"], "minutes": 5, "purpose": "x"}
+            "request_input_grant",
+            {"programs": ["com.apple.textedit"], "minutes": 5, "purpose": "x"},
         )
         typed = await client.call_tool("type_text", {"window_id": 1, "text": "hi"})
     assert typed.is_error is True
@@ -387,7 +395,8 @@ async def test_revoking_brings_the_questions_back(
     server = create_server(config(state, workspace), **dialog_server_kwargs(dialog))
     async with Client(server) as client:
         await client.call_tool(
-            "request_input_grant", {"programs": ["notepad.exe"], "minutes": 5, "purpose": "x"}
+            "request_input_grant",
+            {"programs": ["com.apple.textedit"], "minutes": 5, "purpose": "x"},
         )
         await client.call_tool("type_text", {"window_id": 1, "text": "a"})
         time.sleep(0.01)
@@ -407,7 +416,8 @@ async def test_a_covered_action_still_obeys_every_input_rule(
     server = create_server(config(state, workspace), **dialog_server_kwargs(dialog))
     async with Client(server) as client:
         await client.call_tool(
-            "request_input_grant", {"programs": ["notepad.exe"], "minutes": 5, "purpose": "x"}
+            "request_input_grant",
+            {"programs": ["com.apple.textedit"], "minutes": 5, "purpose": "x"},
         )
         fake_desktop.dialog_open = True
         blocked = await client.call_tool("type_text", {"window_id": 1, "text": "a"})
@@ -443,54 +453,3 @@ def test_grants_can_be_enabled_from_the_cli(state: Path, workspace: Path) -> Non
 
 
 # The real banner and hotkey (Windows): no input is sent.
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="the overlay is Windows only")
-def test_the_real_banner_shows_hides_and_lets_clicks_through() -> None:
-    import ctypes
-    from ctypes import wintypes
-
-    from universal_ai_tools.desktop.overlay import EX_STYLE, HOTKEY_ID, Overlay
-
-    user32 = ctypes.WinDLL("user32")
-    user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
-    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    user32.WindowFromPoint.argtypes = [wintypes.POINT]
-    user32.WindowFromPoint.restype = wintypes.HWND
-    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-
-    text: list[str | None] = [None]
-    pressed: list[bool] = []
-    overlay = Overlay(lambda: text[0], lambda: pressed.append(True), interval=0.1)
-    try:
-        if not overlay.hwnd:
-            pytest.skip("no interactive desktop")
-
-        def settle(want: bool) -> bool:
-            deadline = time.monotonic() + 3
-            while overlay.visible != want and time.monotonic() < deadline:
-                time.sleep(0.05)
-            return overlay.visible
-
-        assert settle(False) is False
-        text[0] = "Claude is controlling notepad.exe (test)"
-        assert settle(True) is True
-        style = user32.GetWindowLongPtrW(overlay.hwnd, -20)  # GWL_EXSTYLE
-        assert style & EX_STYLE == EX_STYLE
-        rect = wintypes.RECT()
-        user32.GetWindowRect(overlay.hwnd, ctypes.byref(rect))
-        middle = wintypes.POINT((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
-        assert (user32.WindowFromPoint(middle) or 0) != overlay.hwnd  # clicks pass through
-
-        user32.PostMessageW(overlay.hwnd, 0x0312, HOTKEY_ID, 0)  # as if the hotkey was pressed
-        deadline = time.monotonic() + 3
-        while not pressed and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert pressed == [True]
-        assert isinstance(overlay.hotkey_registered, bool)
-
-        text[0] = None
-        assert settle(False) is False
-    finally:
-        overlay.close()

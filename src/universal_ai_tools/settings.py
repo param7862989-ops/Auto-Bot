@@ -60,7 +60,7 @@ MAX_CONFIG_BYTES = 256 * 1024
 
 TERMINAL_DISABLED = (
     "general command execution (run_command) is disabled for safety. A started program runs "
-    "with your own rights and cannot be confined on Windows by this server, so it could change "
+    "with your own rights and cannot be confined by this server, so it could change "
     "the server's own code, its configuration, or its audit log, whatever the approval said. "
     "Set 'enabled = false'."
 )
@@ -81,9 +81,7 @@ _SECTION = ConfigDict(extra="forbid", strict=True, frozen=True)
 def default_state_directory(home: Path | None = None) -> Path:
     """Where ``setup`` puts the config file and the audit log: ``~/.universal-ai-tools``.
 
-    Not under ``%APPDATA%``: Claude Desktop from the Microsoft Store runs in an MSIX
-    container whose writes to AppData are redirected to a private copy, which would split
-    the audit log between the two clients.
+    The same folder for Claude Desktop and Claude Code, so both share one audit log.
     """
     return (home or Path.home()) / STATE_DIRECTORY_NAME
 
@@ -97,8 +95,8 @@ class ApprovalSettings(BaseModel):
 
     channel: ApprovalChannelName = "auto"
     """``auto``: the client's own dialog (MCP elicitation) when the client supports it, else a
-    Windows dialog on this PC. ``client``: only the client's dialog. ``desktop_dialog``: only
-    the Windows dialog, the same in every client. When no channel is available the call is
+    dialog on this Mac. ``client``: only the client's dialog. ``desktop_dialog``: only the
+    Mac dialog, the same in every client. When no channel is available the call is
     refused."""
 
     timeout_seconds: Annotated[float, Field(ge=5, le=900)] = 120
@@ -150,7 +148,8 @@ class InputSettings(BaseModel):
     enabled: bool = False
     approval: ApprovalPolicy = "every_call"
     allowed_processes: tuple[Annotated[str, Field(min_length=1, max_length=260)], ...] = ()
-    """When not empty, input goes only to windows of these programs (``notepad.exe``)."""
+    """When not empty, input goes only to windows of these apps, by bundle identifier
+    (``com.apple.TextEdit``)."""
 
     grants: bool = False
     """Adds ``request_input_grant``: one approval allows input to named programs (which must
@@ -158,14 +157,25 @@ class InputSettings(BaseModel):
 
     max_grant_minutes: Annotated[int, Field(ge=1, le=120)] = 30
 
+    sensitive_processes: tuple[Annotated[str, Field(min_length=1, max_length=260)], ...] = ()
+    """Apps to treat as sensitive, by bundle identifier, in addition to the built-in browsers,
+    mail, messaging, and finance apps (``desktop/sensitive.py``): your banking app, for
+    example. In a sensitive app, clicks, Enter, and shortcuts are always asked, and grants
+    last at most a few minutes. This list can only add to the built-in one."""
+
     launchable: tuple[Annotated[str, Field(min_length=1, max_length=64)], ...] = ()
-    """Programs ``launch_app`` may start (``notepad.exe``); empty means no ``launch_app``.
-    Shells, script hosts, and administration tools are refused whatever this says
-    (``desktop/launch.py``)."""
+    """Apps ``launch_app`` may open, by bundle identifier (``com.apple.TextEdit``); empty
+    means no ``launch_app``. Terminals, script editors, and system tools are refused
+    whatever this says (``desktop/launch.py``)."""
 
     @field_validator("launchable", mode="before")
     @classmethod
     def _launchable_as_tuple(cls, value: object) -> object:
+        return tuple(value) if isinstance(value, list) else value
+
+    @field_validator("sensitive_processes", mode="before")
+    @classmethod
+    def _sensitive_as_tuple(cls, value: object) -> object:
         return tuple(value) if isinstance(value, list) else value
 
     @field_validator("allowed_processes", mode="before")
@@ -183,7 +193,7 @@ class SandboxSettings(BaseModel):
     image: Annotated[str, Field(min_length=1, max_length=200, pattern=r"^[a-z0-9./_:@-]+$")] = (
         "python:3.13-slim"
     )
-    """The only image commands run in. It must already be on the PC (``sandbox pull``)."""
+    """The only image commands run in. It must already be on the Mac (``sandbox pull``)."""
     writable: bool = False
     """Whether commands may change files in the workspace. Read-only by default."""
     network: bool = False
@@ -193,7 +203,7 @@ class SandboxSettings(BaseModel):
     max_timeout_seconds: Annotated[int, Field(ge=5, le=3600)] = 900
     max_output_bytes: Annotated[int, Field(ge=1024, le=4 * 1024 * 1024)] = 200_000
     docker: Annotated[str, Field(max_length=1024)] = ""
-    """The trusted docker.exe, set by ``universal-ai-tools sandbox trust``."""
+    """The trusted docker program, set by ``universal-ai-tools sandbox trust``."""
     docker_sha256: Annotated[str, Field(pattern=r"^([0-9a-f]{64})?$")] = ""
     """Its SHA-256; a run refuses if the file no longer matches."""
 
@@ -215,7 +225,7 @@ class GuardSettings(BaseModel):
     model_config = _SECTION
 
     commands: Literal["ask", "claude"] = "ask"
-    """``ask``: Claude Code asks you before every Bash or PowerShell command, whatever its own
+    """``ask``: Claude Code asks you before every Bash command, whatever its own
     rules or mode say. ``claude``: Claude Code's own permission rules decide, except that a
     command naming a protected location is always asked."""
 
@@ -465,7 +475,7 @@ def render_config(config: ConfigFile) -> str:
 
 version = {config.version}
 
-# The one directory the file tools may use. Not your home directory or a drive root.
+# The one directory the file tools may use. Not your home directory or the disk root.
 workspace = {text(config.workspace)}
 
 # DEBUG, INFO, WARNING, ERROR, or CRITICAL. Logs go to the client's MCP log (stderr).
@@ -473,7 +483,7 @@ log_level = {text(config.log_level)}
 
 [approval]
 # How consequential actions are approved: "auto" (the client's dialog if it supports
-# MCP elicitation, else a Windows dialog), "client", or "desktop_dialog".
+# MCP elicitation, else a dialog on this Mac), "client", or "desktop_dialog".
 channel = {text(a.channel)}
 # Seconds to wait for your answer. No answer means no.
 timeout_seconds = {number(a.timeout_seconds)}
@@ -490,8 +500,8 @@ approval = {text(f.approval)}
 # Disabled for safety: a started program runs with your rights and cannot be confined, so
 # it could change the server's own code or audit log. 'enabled = true' is refused.
 enabled = {boolean(t.enabled)}
-# Names found on PATH ("python", "pytest") or absolute paths to .exe files.
-# Shells (cmd, powershell, bash) and administration tools are always refused.
+# Names found on PATH ("python", "pytest") or absolute paths to programs.
+# Shells (zsh, bash), launchers (open, osascript, env), and admin tools are always refused.
 programs = {strings(t.programs)}
 default_timeout_seconds = {number(t.default_timeout_seconds)}
 max_timeout_seconds = {number(t.max_timeout_seconds)}
@@ -499,7 +509,8 @@ max_timeout_seconds = {number(t.max_timeout_seconds)}
 max_output_bytes = {t.max_output_bytes}
 
 [screen]
-# true adds list_windows, capture_screen, and inspect_window (Windows only).
+# true adds list_windows, capture_screen, and inspect_window. macOS asks you once to allow
+# Screen Recording for the app that runs Claude (Terminal, VS Code, or Claude).
 enabled = {boolean(s.enabled)}
 approval = {text(s.approval)}
 # Screenshots are scaled down to at most this width.
@@ -507,20 +518,27 @@ max_image_width = {s.max_image_width}
 
 [input]
 # true adds focus_window, type_text, press_keys, and with [screen] also click, scroll,
-# invoke_element, and set_element_value (Windows only). Emergency stop: push the mouse
-# into a corner of the main screen; resume with 'universal-ai-tools input resume'.
+# invoke_element, and set_element_value. macOS asks you once to allow Accessibility for the
+# app that runs Claude. Emergency stop: Control+Option+Esc; resume with
+# 'universal-ai-tools input resume'.
 enabled = {boolean(i.enabled)}
 approval = {text(i.approval)}
-# If not empty, input goes only to windows of these programs, e.g. ["notepad.exe"].
+# If not empty, input goes only to windows of these apps, by bundle identifier,
+# e.g. ["com.apple.TextEdit"].
 allowed_processes = {strings(i.allowed_processes)}
 # true lets Claude ask once for input to programs listed above, for up to max_grant_minutes,
 # instead of asking before every action. A banner shows while one is active. Stop at any
-# time: Ctrl+Alt+Esc, the mouse in a screen corner, or 'universal-ai-tools grants revoke'.
+# time: Control+Option+Esc, or 'universal-ai-tools grants revoke'.
 grants = {boolean(i.grants)}
 max_grant_minutes = {i.max_grant_minutes}
-# Programs launch_app may start, with no arguments, e.g. ["notepad.exe"]. Only programs
-# installed under Windows or Program Files; shells and admin tools are always refused.
+# Apps launch_app may open, with no documents, by bundle identifier, e.g.
+# ["com.apple.TextEdit"]. Only signed apps in /Applications or /System/Applications;
+# terminals, script editors, and system tools are always refused.
 launchable = {strings(i.launchable)}
+# Sensitive apps, in addition to the built-in web browsers, mail, messaging, and finance
+# apps: clicks, Enter, and shortcuts there are always asked, even under a grant, and grants
+# for them last at most 5 minutes. Add your banking app, e.g. ["com.example.bank"].
+sensitive_processes = {strings(i.sensitive_processes)}
 
 [audit]
 # Empty means audit.jsonl next to this file. Must be outside the workspace.
@@ -528,8 +546,8 @@ path = {text(au.path)}
 max_bytes = {au.max_bytes}
 
 [guard]
-# The Claude Code guard, a hook that checks Claude Code's own tools (Bash, PowerShell,
-# Write, Edit, Read). "ask": Claude Code asks you before every command, whatever its own
+# The Claude Code guard, a hook that checks Claude Code's own tools (Bash, Write, Edit,
+# Read). "ask": Claude Code asks you before every command, whatever its own
 # rules or mode say. "claude": Claude Code's own rules decide, except that a command naming
 # a protected location is always asked.
 commands = {text(g.commands)}

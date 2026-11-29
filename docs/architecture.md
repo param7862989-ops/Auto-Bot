@@ -2,11 +2,16 @@
 
 This document describes Universal AI Tools as of **Milestone 6 (Claude-native execution)**:
 a local MCP execution service that Claude Desktop and Claude Code use to work on the user's
-Windows PC. Claude does all reasoning and planning. This package exposes individual
-operations (file tools, screen capture, mouse and keyboard input; command execution is
-disabled),
-enforces permissions, asks the human for approval, records an audit log, and executes. It
-never calls a model API and needs no API key.
+Mac. Claude does all reasoning and planning. This package exposes individual operations (file
+tools, screen capture, mouse and keyboard input, controls by name through Accessibility,
+opening listed apps, commands in a Docker sandbox; command execution on the Mac itself is
+disabled), enforces permissions, asks the human for approval, records an audit log, and
+executes. It never calls a model API and needs no API key.
+
+**macOS only.** On 2026-11-27 the project moved from Windows to macOS (tested on macOS 26.6,
+Apple Silicon, APFS) and the Windows code was removed (Win32, UI Automation, the Windows
+message box, Job Objects, junction and 8.3-name handling, PowerShell and MSIX paths); version
+control keeps it. The package refuses to import its workspace layer on another platform.
 
 [Threat model](#threat-model) lists what the design defends against and what it does not.
 [Verification status](#verification-status) says what has been tested and what has not.
@@ -62,16 +67,16 @@ value, so a stale registration and a key left in a client's settings are both no
 ├────────────────────────────────────────────────────────────────────────────┤
 │ gate.py     validate → permission decision → approval → audit → dispatch      │
 │   approval.py  client dialog (MCP elicitation, inline or InputRequiredResult) │
-│                or Windows dialog; anything but "approve" is no                │
+│                or a Mac alert (CFUserNotification); only "approve" is yes     │
 │   audit.py     JSON lines, shared lock file, durable "started" records        │
 ├────────────────────────────────────────────────────────────────────────────┤
 │ tools.py    ToolRegistry: which tools exist, risk, annotations, descriptions │
 ├──────────────┬───────────────┬────────────────────┬────────────────────────┤
-│ filesystem.py│ file_actions  │ (terminal.py:      │ desktop/tools.py        │
-│ read/search/ │ edit, mkdir,  │  disabled, never   │ screen + input          │
-│ write_file   │ move          │  registered)       │ safeguards; win32.py    │
+│ filesystem.py│ file_actions  │ sandbox.py (Docker)│ desktop/tools.py        │
+│ read/search/ │ edit, mkdir,  │ (terminal.py:      │ safeguards; macos.py,   │
+│ write_file   │ move          │  disabled)         │ ax.py, banner.py        │
 ├──────────────┴───────────────┴────────────────────┴────────────────────────┤
-│ workspace.py  pinned, link-refusing path confinement │ policy.py  the rules  │
+│ workspace.py  openat/O_NOFOLLOW confinement, F_GETPATH │ policy.py  rules    │
 └────────────────────────────────────────────────────────────────────────────┘
   settings.py  the shared config file      config.py  environment mode
   cli.py / clients.py  setup, doctor, config, audit (never imported by the server)
@@ -133,21 +138,17 @@ logging, construct the server, or start serving. Tests enforce this.
 `tools.py` is the single source of truth for which tools exist and what they are.
 `build_registry(config, limits)` is the only place that decides it: it binds the filesystem
 tools to one `Workspace` for `config.workspace_root` and returns a `ToolRegistry` with exactly
-the tools the configuration allows, in the order the server lists them. It has two consumers,
-which use the same registry instance and so cannot drift apart: the MCP server, which
-registers every spec, and the opt-in agent, which offers the same specs to the model and runs
-the model's calls through `invoke`.
+the tools the configuration allows, in the order the server lists them. The MCP server
+registers every spec and nothing else, and every call goes through the gate and `invoke`.
 
 - **`ToolSpec`** (a frozen dataclass) holds a tool's name, title, description, input model,
   output model, handler, `ToolRisk`, and MCP `ToolAnnotations`. Construction refuses a spec
   whose name is not lower-case words joined by underscores, whose input model is not strict
-  with extra fields forbidden, whose annotation title differs from its title, whose
-  `read_only_hint` contradicts its risk, or whose `destructive_hint` is anything but `false`.
-- **`ToolRisk`** is `READ_ONLY` (`get_platform_info`, `list_files`, `read_file`,
-  `search_files`) or `CREATE` (`write_file`: adds files and never changes existing ones). It
-  is a classification for whoever decides whether to allow a call. The agent's permission
-  policy enforces it for the agent's calls (`READ_ONLY` allowed, `CREATE` needs a human's
-  approval); direct MCP calls are, as before, up to the client.
+  with extra fields forbidden, whose annotation title differs from its title, or whose
+  `read_only_hint` or `destructive_hint` contradicts its risk, and a spec with any risk but
+  `READ_ONLY` that cannot describe its action for approval.
+- **`ToolRisk`** is `READ_ONLY`, `OBSERVE` (screen), `CREATE`, `MODIFY`, `EXECUTE`, or `INPUT`.
+  The gate (below) turns it, with the tool's capability, into allow or ask a human.
 - **Input models** (`ListFilesInput`, `ReadFileInput`, ...) use `STRICT_INPUT`: pydantic
   strict mode, extra fields forbidden, frozen. Their fields carry the descriptions and bounds
   that MCP clients see as the input schema.
@@ -163,8 +164,8 @@ the model's calls through `invoke`.
   `WorkspaceError` from a handler passes through unchanged. Refusal messages name fields
   but never quote argument values, escape the names they quote, and are bounded in length.
 - **Immutable.** A registry has no method to add, replace, or remove a tool, and its table is
-  a read-only mapping. There is no plugin loading. Nothing holding a registry, including the
-  model-driven agent, can make it run a function that `build_registry` did not put there.
+  a read-only mapping. There is no plugin loading. Nothing holding a registry can make it run
+  a function that `build_registry` did not put there.
 
 ### 3. Tool logic (`tools.get_platform_info`, `filesystem.py`)
 
@@ -172,8 +173,10 @@ the model's calls through `invoke`.
   The SDK turns those into both an `output_schema` and `structured_content`, plus a text
   block for clients that do not read structured output, and the text block is indented
   JSON, so a result crosses the wire about twice.
-- `get_platform_info` returns only the application name, version, and status. It does
-  not include paths, configuration, or environment data.
+- `get_platform_info` returns the application name, version, and status. A server
+  started from a config file (as Claude Code starts it) also returns the workspace folder,
+  so Claude can tell the user where it works; nothing else (no config, state, or audit
+  path, no environment). The environment mode returns no paths at all.
 - `list_files`, `read_file`, `search_files`, and `write_file` take a `Workspace` and a
   `FilesystemLimits`. They never touch the filesystem except through the `Workspace`.
   They validate their own non-path arguments (pattern length, result counts, content)
@@ -215,65 +218,48 @@ no user-controlled regular expression and no catastrophic backtracking.
 `Workspace` is the security boundary. It holds the resolved workspace root from
 `AppConfig` and never widens it. Every path argument is treated as untrusted and checked
 in three stages. **What may be accessed is not decided here**: `Workspace` enforces the answers
-from `policy.py` (section 5), and contains no names of its own.
+from `policy.py` (section 5), and contains no names of its own. The module supports macOS
+only and raises `ImportError` elsewhere.
 
 1. **Lexical, before any filesystem access.**
-   - Refuse NUL characters, paths over 4,096 characters, and text the platform cannot encode.
-   - Refuse absolute paths, a leading `/` or `\`, drive letters (including drive-relative
-     `C:file`), and UNC and `\\?\` paths. Both POSIX and Windows rules are applied on every
-     platform.
-   - Split on `/` and `\`, drop empty and `.` components, and refuse any `..` component.
-   - On Windows, refuse components that `os.path.isreserved` flags (device names such as
-     `NUL` or `COM1`, names ending in a dot or space) and any component containing `:`
-     (alternate data streams).
+   - Refuse NUL characters, paths over 4,096 characters, and text that cannot be encoded.
+   - Refuse absolute paths, a leading `/` or `\`, and anything that looks like a drive letter
+     or UNC path (kept from the Windows version: it only refuses more).
+   - Split on `/` and `\` (so a name containing a backslash cannot be addressed), drop empty
+     and `.` components, and refuse any `..` component.
    - Ask the policy about the path. Because this runs before the filesystem is touched, a
      refusal does not reveal whether the path exists.
 2. **Pinned traversal (`Workspace._pin`).** Starting at the root, each component is opened
-   without following links and is verified through that open handle, so what was checked
-   is what the next step uses. A symlink, junction, or other *name-surrogate* reparse point is
-   refused, whether it points inside or outside the workspace. Every non-final component
-   must be a directory. Other reparse points, such as OneDrive cloud files, are ordinary files.
-   - **POSIX:** `openat` with `O_DIRECTORY | O_NOFOLLOW` relative to the previous descriptor,
-     after an `fstatat`, and the opened directory must be the same inode that `fstatat` saw.
-     Each component is a single name with no `/` or `..`, which is why it should give what
-     `openat2(RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)` would. That comparison is reasoning, not a
-     test. A checked directory *can* still be renamed here: the descriptor keeps referring
-     to it, so the swap does not redirect anything.
-   - **Windows:** `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT`, then
-     `GetFileInformationByHandleEx(FileAttributeTagInfo)` on the handle. Windows has no public
-     `openat`, so every handle stays open instead, without `FILE_SHARE_DELETE`. While it is open,
-     another process that tries to rename or delete that directory, or one above it, is refused
-     by the kernel, so the full path used for the next step keeps its meaning. This was tested
-     from a second process on local NTFS only. Handles ask for `FILE_LIST_DIRECTORY` on purpose:
-     the sharing rule ignores handles with only attribute access, which would pin nothing.
-   - The real path of the deepest directory (`GetFinalPathNameByHandleW`, `/proc/self/fd/N`, or
-     `fcntl(F_GETPATH)`) must lie inside the root and pass the policy. This catches 8.3 aliases
-     such as `GIT~1` for `.git`. If the real path cannot be read, the operation is refused. On
-     Linux that includes `/proc` not being mounted and a path longer than the 4,095 bytes the
-     kernel will report, which any process that can rename directories can bring about.
+   with `openat(previous_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)` after an `fstatat`,
+   and the opened directory must be the same inode that `fstatat` saw. A symlink is refused,
+   whether it points inside or outside the workspace, and every non-final component must be
+   a directory. Each component is a single name with no `/` or `..`, which is why it should give
+   what Linux's `openat2(RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)` would; that comparison is
+   reasoning, not a test. A checked directory *can* still be renamed: the descriptor keeps
+   referring to it, so the swap does not redirect anything.
+   - The real path of the deepest directory (`fcntl(fd, F_GETPATH)`) must lie inside the root
+     and pass the policy. **This fails closed:** if the real path cannot be read, the
+     operation is refused. `F_GETPATH` reports at most `MAXPATHLEN` (1,024) bytes, so a file
+     whose absolute path is longer is refused (tested).
 3. **Post-open verification (file contents).** `_read_in` opens the file from the pinned
-   directory without following a link, on POSIX with `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY`, on
-   Windows with `FILE_FLAG_OPEN_REPARSE_POINT` and an attribute check on the handle. Then, on
-   the open descriptor:
+   directory with `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY`. Then, on the open descriptor:
    - It must be a regular file and the *same file* (device and inode) that was inspected.
-     Windows directory scans report no file ID, so a scanned entry has nothing to compare; the
-     other checks here still run on what was actually opened.
-   - Its real path must be inside the root and pass the policy for reading, which catches
-     aliases such as `ENV~1` for `.env`. As for directories, a real path that cannot be read
-     refuses the read.
+   - Its real path (`F_GETPATH`) must be inside the root and pass the policy for reading. APFS
+     volumes are case-insensitive by default, and the real path reports the name as stored,
+     so another spelling of a protected name is caught here as well as lexically.
    - It must have one name. `st_nlink > 1` is refused, because a hard link can be any file on
      the volume, and only this check can see that. **This is not guaranteed against a
-     concurrent attacker:** on Linux a process that creates and removes links at the same
-     moment can beat it; see the first entry under [Known limitations](#known-limitations).
+     concurrent attacker** who creates and removes links at the same moment; see
+     [Known limitations](#known-limitations).
    - Files larger than the limit are refused by their `fstat` size, and then at most limit + 1
      bytes are read, in case the file grows during the read.
 
 `list_files` and `search_files` use the same traversal. `scan_directory` lists a pinned
-directory (`os.scandir` on the descriptor on POSIX, by the pinned path on Windows) and
-inspects each entry with `DirEntry.stat(follow_symlinks=False)`. Links are reported as `symlink`
-and never descended into. `search_files` reads through a `FileReader`, which keeps the current
-parent pinned between files, because walking down from the root for each file was most of the
-cost of a search. Every read still runs all of stage 3.
+directory (`os.scandir` on the descriptor) and inspects each entry with
+`DirEntry.stat(follow_symlinks=False)`. Links are reported as `symlink` and never descended
+into. `search_files` reads through a `FileReader`, which keeps the current parent pinned
+between files, because walking down from the root for each file was most of the cost of a
+search. Every read still runs all of stage 3.
 
 #### Creating files (`Workspace.create_file`)
 
@@ -288,37 +274,25 @@ and nothing is created until all checks before step 5 have passed:
 2. **Pinned parent.** The stage-2 traversal, held for the whole operation. The parent must
    exist and be a directory, and no component may be a link. Missing parents are reported as
    such and are never created.
-3. **Parent real path.** The real path of the parent, joined with the new name, must pass
-   the policy for creating. This catches 8.3 aliases such as `NODE_M~1`.
+3. **Parent real path.** The real path of the parent (`F_GETPATH`), joined with the new
+   name, must pass the policy for creating.
 4. **Free target.** The name must not exist. This gives a clear error for the common case; it
    is *not* what prevents overwriting.
 5. **Exclusive create.** This is what prevents overwriting, including when something
-   appears between step 4 and step 5:
-   - **POSIX (Linux, macOS):** `openat(parent_fd, name, O_WRONLY | O_CREAT | O_EXCL |
-     O_NOFOLLOW)`. `O_EXCL` fails on any existing name, including a dangling symlink.
-   - **Windows:** `CreateFileW` with `CREATE_NEW` and `FILE_FLAG_OPEN_REPARSE_POINT`, with
-     share mode 0 and `DELETE` access, by a full path whose components are all pinned.
-     `CREATE_NEW` never opens an existing file, directory, symlink, or junction. Share mode 0
-     stops other processes from opening, renaming, or deleting the file while it is written.
-   - Platforms without `dir_fd` support refuse every filesystem operation rather than get a
-     weaker implementation.
+   appears between step 4 and step 5: `openat(parent_fd, name, O_WRONLY | O_CREAT | O_EXCL |
+   O_NOFOLLOW)`. `O_EXCL` fails on any existing name, including a dangling symlink.
 6. **Verify before writing.** The new descriptor must be a regular file, and its real path must
    pass the policy and equal the parent's real path from step 3 joined with the requested name.
-   On POSIX the pinned parent can be renamed, and this is what detects that: the file is then
+   The pinned parent can be renamed, and this is what detects that: the file is then
    somewhere other than the path that was checked, so it is refused.
 7. **Write and flush.** All bytes are written in a loop, then `fsync`ed, then the
    descriptor is closed. Success is reported only after all three succeed.
 
 If steps 6 or 7 fail, or the call is interrupted, the new file is removed and the error
-says whether removal succeeded:
-
-- **Windows:** the file is marked delete-on-close through its own handle
-  (`SetFileInformationByHandle(FileDispositionInfo)`). This can only ever remove the file
-  this call created, whatever its name is by then.
-- **POSIX:** there is no unlink-by-descriptor. The name is unlinked relative to the pinned
-  parent directory, and only if `fstatat` shows it is still the same inode that was
-  created. Otherwise the file is left in place and the error says it could not be removed
-  safely.
+says whether removal succeeded. There is no unlink-by-descriptor: the name is unlinked
+relative to the pinned parent directory, and only if `fstatat` shows it is still the same
+inode that was created. Otherwise the file is left in place and the error says it could not
+be removed safely.
 
 Error messages are built only from the normalized, workspace-relative path and fixed text.
 `OSError` details (`filename`, `strerror`) are never included, because they can contain
@@ -331,15 +305,18 @@ because it can quote a path as the client sent it.
 path components: no filesystem access, no state, and no MCP. Nothing else names a protected path,
 and a test parses `workspace.py` and `filesystem.py` to keep it that way.
 
-`refusal(parts, operation)` returns a reason or `None`. There are three operations:
+`refusal(parts, operation)` returns a reason or `None`. There are four operations:
 
-| Path                                   | `LIST`   | `READ`   | `CREATE` |
-| -------------------------------------- | -------- | -------- | -------- |
-| Repository metadata (any component)    | refused  | refused  | refused  |
-| Sensitive directory (any component)    | refused  | refused  | refused  |
-| Sensitive file name (final component)  | allowed  | refused  | refused  |
-| Excluded directory (any component)     | allowed  | allowed  | refused  |
-| Anything else                          | allowed  | allowed  | allowed  |
+| Path                                   | `LIST`   | `READ`   | `CREATE`, `MODIFY` |
+| -------------------------------------- | -------- | -------- | ------------------ |
+| Repository metadata (any component)    | refused  | refused  | refused            |
+| Sensitive directory (any component)    | refused  | refused  | refused            |
+| Sensitive file name (final component)  | allowed  | refused  | refused            |
+| Excluded directory (any component)     | allowed  | allowed  | refused            |
+| Anything else                          | allowed  | allowed  | allowed            |
+
+Names are compared case-folded (APFS is case-insensitive by default), and trailing dots and
+spaces are ignored, a rule kept from Windows that on macOS only refuses more.
 
 `read_file` and `search_files` both use `READ`, and `list_files` uses `LIST`. A name in a
 directory listing is not content, so the *parent's* `LIST` still shows `.git` and `.env` as
@@ -366,8 +343,8 @@ the server does:
 - It removes what hides text or drives a terminal, in `escape_text` (keeps tabs and line
   endings) and `escape_line` (one-line values). The set is C0 and C1 controls, DEL, line and
   paragraph separators, bidirectional overrides and isolates, lone surrogates, and tag characters.
-  Lone surrogates matter for another reason too: undecodable POSIX file names arrive as lone
-  surrogates, and those cannot be encoded as JSON at all.
+  (APFS refuses file names that are not valid UTF-8, which a test checks, so undecodable names
+  cannot occur in a workspace on an APFS volume.)
 - It keeps `U+FEFF` and zero-width joiners, which ordinary scripts and emoji use.
 - It counts replacements in `escaped_characters`, so a reader can tell whether `content` is
   exact. An escape cannot otherwise be told from the same characters in the source.
@@ -377,65 +354,40 @@ not occur by accident, and a usable form would have to carry the control charact
 
 #### Known limitations
 
-- **Open defect: the hard-link check can be beaten on Linux.** `read_file` and `search_files`
-  can return the content of a file outside the workspace. It takes a second process that can
-  write in the workspace and hard-link the target file, running at the same moment. No MCP tool
-  can do this by itself, because no tool creates links. The process links the outside file into
-  the workspace, the server opens it, and the process unlinks the workspace name before `fstat`
-  runs, so `st_nlink` reads 1 and the check passes. `tests/test_races.py` reproduces this:
-  `test_concurrent_hard_link_substitution_never_escapes` fails in many of its two-second runs
-  on ext4: roughly a third when first measured, and 14 of 20 in a later run under WSL2. The rate
-  depends on the machine and its load. The cause was confirmed by recording the descriptor at
-  each leak.
-  **It is not fixed, and hard-link protection is NOT guaranteed against a concurrent
-  attacker** on any platform. The test stays in place, failing intermittently. It was not
-  observed on Windows, where the open handle lacks `FILE_SHARE_DELETE`, but that is an
-  observation under load and not a proof. Other POSIX systems were not tested.
-
-  No further workaround is planned. A rejected candidate added more checks after the read
-  (re-reading the descriptor's path, listing the parent directory to wait for an unlink in
-  progress, and reading the link count again). Review found that it could still be beaten, for
-  example by moving the name to another directory before removing it. More fundamentally,
-  the link count, the file's names, and the content can only be observed at separate moments,
-  and a concurrent process can change them in between. Only the containment in
+- **The hard-link check is not guaranteed against a concurrent attacker.** `read_file` and
+  `search_files` refuse a file with more than one name, but the link count is read once,
+  after opening. A second process that can write in the workspace could link an outside file
+  in, let the server open it, and unlink the workspace name before `fstat` runs, so that
+  `st_nlink` reads 1. No MCP tool can do this by itself, because no tool creates links. On
+  Linux this race was reproduced (`test_concurrent_hard_link_substitution_never_escapes` failed
+  in many runs on ext4); on macOS the same test has passed, which is an observation under load
+  and not a proof. Only the containment in
   [Planned: stronger containment](#planned-stronger-containment) addresses this.
-- **Mount points on POSIX.** A bind mount inside the workspace is not a link and is not detected.
-  Creating one needs root. Windows volume mount points are name-surrogate reparse points and are
-  refused.
+- **Mount points.** A mount inside the workspace is not a link and is not detected. Creating
+  one needs root, or a disk image the user mounts.
 - **The root's own ancestors are not pinned.** The walk starts at the root path. If a directory
-  above the root is swapped, the real-path checks refuse what is then opened, on platforms that
-  can report a real path.
-- **Hard links created after the check.** The link count is read once, after opening. A hard link
-  made to a file while it is being read does not matter, because the content already belongs
-  to the name that was checked. A file whose other names are all deleted becomes readable again.
-- **Hard links on filesystems that do not count them.** Some network filesystems report a count
-  of 1, and such a link cannot be told apart from an ordinary file.
-- **File replaced after a scan, on Windows.** A directory scan gives no file ID there, so a search
-  cannot notice that an entry became a different ordinary file. Every other check still runs on
-  what was opened.
+  above the root is swapped, the real-path checks refuse what is then opened.
+- **Hard links created after the check.** A hard link made to a file while it is being read does
+  not matter, because the content already belongs to the name that was checked. A file whose
+  other names are all deleted becomes readable again.
 - **Renaming an existing sensitive file.** Rules apply to names. If something else renames `.env`
   to `notes.txt`, `notes.txt` is an ordinary file.
-- **Real paths are required on Linux.** If `/proc/self/fd` cannot be read, every filesystem
-  tool refuses rather than skipping the real-path checks. Without `/proc` mounted, the tools
-  are therefore unusable. A file whose absolute path exceeds 4,095 bytes is refused, because
-  the kernel will not report it.
-- **Other platforms.** On platforms other than Windows, Linux, and macOS, the real-path checks
-  are skipped. Protection then rests on the traversal, the same-file identity check, and
-  `O_NOFOLLOW`. **macOS has been type-checked but never run.**
-- **Directory permissions.** Every parent is opened for listing. A file under a directory you may
-  traverse but not list (mode `0o311` on POSIX, or a Windows ACL) cannot be reached.
-- **Brief sharing conflicts on Windows.** A directory that another process holds open with `DELETE`
-  access, such as during a rename, is reported as permission denied. Conversely, a rename by
-  another process fails while a call has that directory pinned. Calls last milliseconds, but
-  a search keeps the current directory pinned between its files.
+- **Real paths are required.** If `F_GETPATH` fails, every filesystem tool refuses rather than
+  skipping the real-path checks. A file whose absolute path exceeds 1,024 bytes is refused,
+  because the kernel will not report it.
+- **Case-sensitive volumes.** Names are compared case-folded, which on a case-sensitive APFS
+  volume refuses more than strictly needed (for example a move of `src` into `SRC/x` when they
+  are different directories is refused as "into itself"). The case-only rename test is skipped
+  on a case-insensitive volume, the usual setup; the case-sensitive variant was not run.
+- **Directory permissions.** Every parent is opened for listing. A file under a directory you
+  may traverse but not list (mode `0o311`) cannot be reached.
 - **Prompt injection stays possible.** Labels and escapes do not stop a model from following
   plain text in a file. See [Untrusted output](#untrusted-output).
 - **Sensitive names are a safety net, not a secrets scanner.** Secrets stored under other
   file names are readable like any other workspace file, and `list_files` still shows the names
   of sensitive files and their sizes.
-- **Cloud placeholders.** Reading files that exist only in the cloud may make the sync client
-  download them. Files are opened with `FILE_FLAG_OPEN_REPARSE_POINT`, and that combination
-  **has not been tested on a dehydrated placeholder**; a hydrated OneDrive folder works.
+- **Cloud and network folders.** iCloud Drive "optimised storage" placeholders, SMB shares, and
+  other file providers were not tested; reading a placeholder may make macOS download it.
 - **Name-based exclusions.** Excluded directories are recognized by name only. A user's own
   directory called `venv` or `.cache` is also skipped by recursive listing and search, and a
   renamed `.git.bak` is an ordinary directory.
@@ -447,20 +399,18 @@ not occur by accident, and a usable form would have to carry the control charact
   [The gate](#the-gate-gatepy)). Environment mode, kept for old registrations, is read-only
   (writes are refused because it has neither approval nor an audit log) and logs refusals to
   stderr only.
-- **POSIX cleanup race.** Removing a failed file means a `fstatat` identity check followed by
+- **Cleanup race.** Removing a failed file means a `fstatat` identity check followed by
   `unlinkat`. A process that renames the file away and puts its own file at the name in the
   instant between those two calls could have its file removed. This needs write access to
   the workspace and precise timing, and only matters when a write has already failed.
 - **Hard kill mid-write.** If the server process is killed or the machine loses power while
   a file is being written, a partial file can remain. Normal errors and interruptions
-  (exceptions, `KeyboardInterrupt`) are cleaned up. On POSIX, other processes can also see
-  the file while it is being written; on Windows, share mode 0 keeps them out.
+  (exceptions, `KeyboardInterrupt`) are cleaned up. Other processes can see the file while
+  it is being written.
 - **Created files can still matter.** `write_file` cannot overwrite anything, but a new
   file can change how other tools behave, for example a new CI workflow under `.github/`,
   a new `conftest.py`, or a new script. Only protected and excluded locations are refused.
   Review what an AI client creates before running it.
-- **One coarse switch.** `UNIVERSAL_AI_TOOLS_ENABLE_WRITE_TOOLS` is fixed at startup, and there
-  is no per-tool or per-directory configuration.
 - **MCP validation is lenient.** MCP calls are validated by the SDK, which coerces some values
   and drops undeclared properties, as it always did; only direct registry callers get strict
   rejection. A `write_file` call with an extra property such as `"mode": "overwrite"` succeeds
@@ -522,10 +472,19 @@ typed text, or command output; command arguments that look like credentials are 
   with the approval timeout, and removes it on first use. A retry with other arguments, a
   forged or replayed nonce, or an expired one approves nothing. The SDK also seals
   `request_state` with an ephemeral key.
-- **Windows dialog.** `MessageBoxW` (Yes/No, No is the default button, topmost) in a worker
-  thread owned by the server, titled `Universal AI Tools - approval required`. On timeout or
-  cancellation the gate posts "No" to the dialog's window, so it never lingers as a live
-  approval. Available only when the process has an interactive input desktop.
+- **Mac dialog.** A `CFUserNotification` alert (CoreFoundation, through `ctypes`), titled
+  `Universal AI Tools - approval required`, with two buttons: "Don't Allow", the default
+  button, so Return refuses, and "Allow". `show_mac_dialog` runs in a worker thread and waits
+  with `CFUserNotificationReceiveResponse`; `answer_from_response` is the whole mapping: only
+  the alternate response ("Allow") is yes, and a missing response, a cancel response, or an
+  answer that arrives after the call was abandoned is not. On timeout or cancellation the
+  gate withdraws the alert (`CFUserNotificationCancel`); the alert is also created with the
+  approval timeout, so the system withdraws it even if the server is gone. `DialogHandle`
+  serialises withdrawal and release under one lock (`close` cancels under the lock;
+  `finished` clears the cancel function before the notification is released), so a late
+  `close` from another thread can never touch a released alert. The channel is available only
+  in a logged-in graphical session (`CGSessionCopyCurrentDictionary`), not over SSH. The alert
+  is shown by the `UserNotificationCenter` process, which the input tools never touch.
 - The form is closed (`extra="forbid"`, strict): only `{"decision": "approve"}` approves.
   Decline, cancel, `deny`, extra fields, empty content, errors, and silence all mean no.
 - **The question is complete and unambiguous** (`render_approval`). Nothing is shortened.
@@ -540,10 +499,10 @@ typed text, or command output; command arguments that look like credentials are 
   characters count two) without changing a character. `tests/test_approval_integrity.py` reads
   rendered values back and requires the original exactly.
 - **Display limits.** A request that does not fit the channel's limits is refused
-  (`ApprovalTooLargeError`, decision `too_large`). The Windows dialog's limits are estimated
-  from `SPI_GETWORKAREA` and the message font (`limits_for_screen`: at most 5/8 of the work
-  area wide, 200 px of chrome, lines 1.5 font heights, every character one font height wide;
-  40-90 cells, 12-60 lines). The client's are fixed at 200 lines of 100 cells and 20,000
+  (`ApprovalTooLargeError`, decision `too_large`). The Mac alert's limits are fixed and
+  conservative: 30 lines of 56 cells (`DEFAULT_DESKTOP_DIALOG_LIMITS`), because the alert wraps
+  text at a fixed width; how much a very long alert shows has not been measured. The client's
+  are fixed at 200 lines of 100 cells and 20,000
   characters: MCP lets a server learn nothing about how much of a message a client displays,
   and whether Claude Code and Claude Desktop show that much in full is unverified.
 
@@ -554,12 +513,25 @@ names: see the module docstring and the threat model. `build_registry` gives the
 `TrustedPaths.for_service(service)`. Its runtime part (`trusted._Runtime`, one per process,
 from `workspace.runtime_trusted_paths`) is refreshed before every check: modules imported
 since the last check, a changed `sys.path` and the `.pth` files in its new entries,
-setuptools editable-finder mappings. The Startup folders and PowerShell profile folders
-(`trusted.autostart_paths`, from the Windows known folders) are protected too, because a file
-written there runs a program later. `Workspace` checks it in `_require_unprotected`, called
-lexically before anything is opened and again, in `_require_allowed`, on the real path of
-every location a `CREATE` or `MODIFY` touches: so an 8.3 name, another case, a junction
-given as the protected location, or a renamed parent is caught. A `sys.path` entry or Python
+setuptools editable-finder mappings. The places from which macOS runs programs by itself
+(`trusted.autostart_paths`: `~/Library/LaunchAgents`, `/Library/LaunchAgents`,
+`/Library/LaunchDaemons`, the login-items database folder
+`~/Library/Application Support/com.apple.backgroundtaskmanagementagent`, and
+`~/Library/Scripts/Folder Action Scripts`) are protected too, because a file written there
+runs a program later. `Workspace` checks it in `_require_unprotected`, called lexically
+before anything is opened and again, in `_require_allowed`, on the real path of every
+location a `CREATE` or `MODIFY` touches: so another case, a symlink given as the protected
+location, or a renamed parent is caught.
+
+**Comparison on APFS.** `trusted.normalize` reduces every protected location and every
+candidate to `unicodedata.normalize("NFD", path).casefold()`. `os.path.normcase` folds case
+on Windows but does nothing on macOS, and `os.path.realpath` keeps the spelling it was given,
+while APFS ignores case and Unicode normalization by default: before the port, the Claude Code
+guard compared `~/.CLAUDE/settings.json` and `~/.claude/settings.json` as different paths
+although they are the same file, so a change of case could pass the guard. Folding on a
+case-sensitive volume only makes more paths match, so it only protects more. Comparisons use
+the folded form; filesystem calls (for example the guard's hard-link `stat`) use the real path
+as it is on disk. A `sys.path` entry or Python
 prefix that strictly contains the workspace protects nothing in it (Python imports only its
 direct entries); any other protected location containing the workspace protects all of it.
 `server.check_isolated_start` refuses to run at all when the current directory is on
@@ -577,37 +549,40 @@ approval, filesystem, terminal, screen, input, and audit settings. `load_service
 picks the mode: `UNIVERSAL_AI_TOOLS_CONFIG` set means file mode, and then setting any
 individual variable as well is an error. The config file, its directory, and the audit log
 must be outside the workspace, and the workspace must not contain Claude's settings
-(`~/.claude`, `~/.claude.json`, `%APPDATA%\Claude`, `%LOCALAPPDATA%\Packages\Claude_*`).
+(`~/.claude`, `~/.claude.json`, `~/Library/Application Support/Claude`).
 
-The default location is `~/.universal-ai-tools/`, not `%APPDATA%`: the Microsoft Store build
-of Claude Desktop runs in an MSIX container whose writes under AppData are redirected to a
-private copy, which would split the audit log between the two clients.
+The default location is `~/.universal-ai-tools/`, the same folder for both clients, so they
+share one audit log, one emergency-stop file, and one input lock. Apps are named in the
+config by bundle identifier (`[input] allowed_processes`, `[input] launchable`, for example
+`com.apple.textedit`), compared case-folded.
 
 ### Changing files (`file_actions.py`, `workspace.py`)
 
 - `Workspace.replace_file` reads the existing file through the same pinned, verified path as
   `read_bytes`, with the real-path check under `Operation.MODIFY`, computes the new content,
   writes it to a new temporary file in the same pinned directory (created exactly as
-  `create_file` creates files, `CREATE_NEW` / `O_EXCL`, flushed), checks that the original's
-  identity did not change, and renames the temporary file over it (`MoveFileExW` with
-  replace / `renameat`). The rename replaces the directory entry and never writes through a
-  link. On any failure the temporary file is removed and the original is untouched.
+  `create_file` creates files, `O_EXCL`, flushed), checks that the original's identity did
+  not change, and renames the temporary file over it (`renameat`). The rename replaces the
+  directory entry and never writes through a link. On any failure the temporary file is
+  removed and the original is untouched.
 - `Workspace.make_directory` creates one directory under a pinned parent, after the
   real-path check under `Operation.CREATE`.
 - `Workspace.move` pins both parents, refuses links, a destination inside the source, and an
   existing destination, checks the source's real path under `MODIFY` and the destination's
-  under `CREATE`, and renames without replacing (`MoveFileExW` without replace on Windows,
-  `renameat2(RENAME_NOREPLACE)` on Linux; elsewhere a check then rename, with a narrow race).
-  Afterwards the item at the destination must be the one that was moved.
+  under `CREATE`, and renames with `renameatx_np(RENAME_EXCL)`: the kernel refuses
+  atomically if anything exists at the destination, so there is no check-then-rename race. A
+  rename that only changes the case of a name on a case-insensitive volume is the same entry,
+  and the kernel allows it (`_require_new` also accepts it, by inode). Afterwards the item at
+  the destination must be the one that was moved.
 - `Operation.MODIFY` follows the `CREATE` rules: repository metadata, sensitive directories,
   sensitive file names, and excluded directories are refused.
 
 ### Command execution: disabled (`terminal.py`)
 
-General command execution is disabled. A program started by the server runs with the user's
-rights, and on Windows this server has no boundary that would stop it from changing the
-server's code, Python environment, configuration, or audit log: no restricted token,
-AppContainer, or separate account is used, and none has been built and verified. A
+General command execution on the Mac is disabled. A program started by the server runs
+with the user's rights, and this server has no boundary that would stop it from changing the
+server's code, Python environment, configuration, or audit log: no sandbox profile or
+separate account is used, and none has been built and verified. A
 program-name allowlist does not help, because interpreters and test runners (`python`,
 `pytest`, `npm`) execute whatever the project or their arguments contain. So the capability is
 off, in three independent places:
@@ -620,64 +595,148 @@ off, in three independent places:
    code-executing tool added later would need a fresh approval for each call.
 
 Indirect routes: the file tools cannot write into the protected runtime (no planted module or
-`.pth` file), into the Startup folders, or into PowerShell profile folders. Input tools refuse
-terminals, Explorer, the Run box, and the Windows key. What is not covered: a file the user
-later opens or runs themselves, another program on the PC, and Claude Code's own shell tool,
-which this server does not control.
+`.pth` file) or into LaunchAgents, LaunchDaemons, login items, or Folder Action scripts. Input
+tools refuse terminals, Finder, the Dock, Spotlight, and shortcuts such as Cmd+Space. What is
+not covered: a file the user later opens or runs themselves, another program on the Mac, and
+Claude Code's own shell tool, which this server does not control. Commands can run in a
+Docker container instead (see [Commands in a sandbox](#commands-in-a-sandbox-sandboxpy)).
 
-`terminal.py` is kept, with its tests (`test_terminal.py`, and the gate's handling of an
-`EXECUTE` tool in `test_approval_integrity.py` and `test_audit_completeness.py`, through
-`service_support.registry_with_terminal`): resolved programs, `BLOCKED_PROGRAMS`, no shell, a
-pinned working directory, an allowlisted environment, a Job Object with `KILL_ON_JOB_CLOSE`
-assigned before the process resumes, capped and escaped output, one command at a time. None
-of that confines the program, which is why it stays unreachable.
+`terminal.py` is kept, ported to macOS, with its tests (`test_terminal.py`, and the gate's
+handling of an `EXECUTE` tool in `test_approval_integrity.py` and `test_audit_completeness.py`,
+through `service_support.registry_with_terminal`):
+
+- programs resolved once to absolute paths and offered by the name they were listed under
+  (Homebrew and uv install `python` as a symlink to `python3.13`; the listed name is kept);
+- `BLOCKED_PROGRAMS`, checked on the listed name and the symlink target before the file is
+  read: shells, launchers that run another program (`env`, `xargs`, `nohup`, `arch`,
+  `open`, `osascript`, `launchctl`, `shortcuts`, ...), and privilege, keychain, privacy,
+  and system tools (`sudo`, `security`, `tccutil`, `csrutil`, `defaults`, `diskutil`, ...);
+- a file must be a Mach-O program or a `#!` script, and a script whose interpreter (or
+  `/usr/bin/env` target) is blocked is refused;
+- no shell, a pinned working directory, an allowlisted environment (`PATH`, `HOME`, `TMPDIR`,
+  `LANG`, ...; never `SSH_AUTH_SOCK` or client tokens), capped and escaped output, one command
+  at a time;
+- no job object exists on macOS: the program gets its own session and process group, and
+  while it runs its descendants are recorded through `libproc` (`proc_listchildpids`, with
+  each process's start time from `proc_pidinfo`); when it ends, times out, or is cancelled,
+  the group and every recorded descendant still running are killed, and a recorded id is
+  killed only if its start time still matches, so a reused id is never a victim. A
+  descendant that starts and leaves its group between two checks (about 20 ms apart) can
+  escape.
+
+None of that confines the program, which is why it stays unreachable.
+
+### Commands in a sandbox (`sandbox.py`)
+
+`run_in_sandbox` runs one command in a new Docker container that is deleted afterwards: the
+workspace mounted at `/work` (read-only unless `[sandbox] writable = true`), no network unless
+`[sandbox] network = true`, `--cap-drop ALL`, `no-new-privileges`, user `1000:1000`, a
+read-only root file system, CPU, memory, process, and time limits, and only the configured
+image, which must already be present (`--pull never`). Every run needs approval. The `docker`
+program is found on PATH or where Docker Desktop for Mac puts it (`~/.docker/bin`,
+`/usr/local/bin`, `/opt/homebrew/bin`, `/Applications/Docker.app`, `~/Applications/Docker.app`),
+resolved through its symlinks, and trusted only by the SHA-256 of that real file recorded by
+`sandbox trust`: Docker Desktop can live in a folder the user's own programs can change (on the
+development Mac it is on the Desktop). The container boundary is Docker's.
 
 ### Screen and input (`desktop/`)
 
-`desktop/tools.py` makes every decision; `desktop/win32.py` only reports facts and performs
-the action (`EnumWindows`, `GetForegroundWindow`, `WindowFromPoint`, GDI `StretchBlt` with
-`HALFTONE`, `SendInput`, `SetForegroundWindow` with `AttachThreadInput`, process image names
-and token elevation through `OpenProcess` and `OpenProcessToken`). The process is made
-per-monitor DPI aware so screen coordinates are physical pixels throughout. Screenshots are
-encoded as PNG in pure Python (`desktop/png.py`) and returned as MCP image content; they are
-kept only in the MCP response.
+`desktop/tools.py` makes every decision; `desktop/macos.py` (`MacBackend`) only reports facts
+and performs the action, through PyObjC: Quartz for windows, screenshots, and events, AppKit
+for apps, and the Accessibility API (HIServices) for focusing windows, hit-testing, and
+reading what typing produced. Nothing in `desktop/` is imported unless `[screen]` or `[input]`
+is enabled.
 
-Input safeguards, checked under a machine-wide named mutex
-(`Local\UniversalAITools.Input`) so the two clients' servers never interleave input:
-the named window must exist, must not belong to a protected program, class, this process,
-or an elevated process (or one whose rights cannot be read), must be in
-`[input] allowed_processes` if that is set, and no approval dialog may be open anywhere.
-Then the window is brought to the foreground and, for clicks and scrolls, must be the
-top-level window under the point, which must lie inside a screenshot no older than five
-minutes. Typing re-checks the focus and the absence of approval dialogs every eight
-characters.
+- **Coordinates.** Window bounds (`CGWindowListCopyWindowInfo`), mouse events, and capture
+  regions are all in global display points (origin at the top-left of the main display), so
+  a point read from a screenshot maps back exactly whatever the Retina scale is.
+- **Windows.** `list_windows` lists layer-0 windows with a size, front to back, each with its
+  app's bundle identifier (`NSRunningApplication`) and whether its process runs as root or as
+  another user (`proc_pidinfo` owner; unreadable counts as root). Only layer-0 windows are
+  "normal"; menus, the menu bar, the Dock, alerts, and overlays are refused as targets.
+- **Screenshots.** `CGWindowListCreateImage` (deprecated since macOS 15, still working on
+  macOS 26.6), redrawn into a known 32-bit BGRA bitmap of the requested size so row padding
+  does not matter, encoded as PNG in pure Python (`desktop/png.py`), and returned as MCP image
+  content; kept only in the MCP response.
+- **Hit-testing (`window_at`).** Window geometry cannot answer "which window is under this
+  point" on macOS: the Dock keeps an invisible window over the whole screen at layer 20,
+  above every app, and the live test found every click refused. The backend asks
+  Accessibility (`AXUIElementCopyElementAtPosition`), which hit-tests as the window server
+  routes a click, traces the element to its window, and matches that window to a window id by
+  owner and frame. Anything else (the Dock, a menu, an alert, no match) gives 0, and the
+  click is refused.
+- **Focus.** Since macOS 14 an app is activated only cooperatively, and a request from a
+  background process is ignored (the live test found focusing failed). The backend raises the
+  window (`AXRaise`, `AXMain`) and sets the app's `AXFrontmost` through Accessibility, then
+  checks that the window is in front.
+- **Input.** `CGEventPost` at `kCGHIDEventTap`: mouse events with a click count, scroll-wheel
+  events in lines, key events with explicit modifier flags, and typing as Unicode key events
+  (`CGEventKeyboardSetUnicodeString`), one character about every 20 ms, with Return and Tab
+  sent as keys. Keys are macOS virtual key codes; letters and punctuation are ANSI (US)
+  positions. `focused_text` reads the focused control's `AXValue` (never of an
+  `AXSecureTextField`) to check what typing produced.
+- **Permissions.** macOS grants Screen Recording (without it a screenshot shows only the
+  desktop and the menu bar) and Accessibility (without it posted events are silently dropped)
+  to the app that runs the server: Terminal, iTerm, or VS Code for Claude Code, Claude for
+  Claude Desktop. The backend checks both (`CGPreflightScreenCaptureAccess`,
+  `AXIsProcessTrusted`) and refuses with a message naming the setting instead of returning a
+  misleading picture or sending input that would vanish.
+
+Input safeguards, checked under a lock shared by every server process of the user
+(`flock` on `~/.universal-ai-tools/input.lock`), so the two clients' servers never interleave
+input: the named window must exist, must not belong to a protected app (by bundle
+identifier: Claude, Codex `com.openai.codex`, terminals and editors including every
+`com.jetbrains.*` app, Finder, the Dock, Spotlight, the menu bar and Control Centre,
+`UserNotificationCenter` and `SecurityAgent`, System Settings, Keychain Access, Activity
+Monitor, Script Editor, Automator, Shortcuts, password managers), must be a normal (layer-0)
+window, must not belong to this process or to a process running as root or another user, must
+be in `[input] allowed_processes` if that is set, and no system alert may be on screen
+(`approval_dialog_open` treats any `UserNotificationCenter` window as an open approval). Then
+the window is brought to the front and, for clicks and scrolls, must be the window under the
+point by the Accessibility hit test, inside a screenshot no older than five minutes. Typing
+re-checks the pointer, the focus, and the absence of alerts every four characters. Refused
+keys: Fn and Globe; refused shortcuts: Cmd+Space (Spotlight), Control+Space, Cmd+Option+Space,
+Cmd+Option+Esc (Force Quit), Cmd+Option+Shift+Esc, Control+Cmd+Q (lock screen), Cmd+Shift+Q and
+Cmd+Option+Shift+Q (log out), and Control+Option+Esc (the user's stop hotkey).
 
 ### The Claude Code guard (`guard.py`)
 
-Claude Code's built-in tools (Bash, PowerShell, Write, Edit, MultiEdit, NotebookEdit, Read,
-Glob, Grep) do not call the MCP server. The guard is a Claude Code hook, registered by
-`setup` in `~/.claude/settings.json` for `PreToolUse`, `PostToolUse`, and
-`PostToolUseFailure` with the matcher `*`, in exec form (`command` is the runtime's
-`python.exe`, `args` are `-I -m universal_ai_tools.guard --config <file>`), with
-`"onFailure": "block"` on `PreToolUse`.
+Claude Code's built-in tools (Bash, Write, Edit, MultiEdit, NotebookEdit, Read, Glob, Grep;
+and PowerShell, which can be installed on macOS, is treated as a command tool too) do not call
+the MCP server. The guard is a Claude Code hook, registered by `setup` in
+`~/.claude/settings.json` for `PreToolUse`, `PostToolUse`, and `PostToolUseFailure` with the
+matcher `*`, in exec form (`command` is the runtime's `bin/python`, `args` are
+`-I -m universal_ai_tools.guard --config <file>`), with `"onFailure": "block"` on
+`PreToolUse`.
 
 Per call it reads only the `version`, `[audit]`, and `[guard]` keys of the config file, with
-`tomllib` and no pydantic (about 0.3 s per call on the development PC, measured end to end),
-builds the same protected set as the file-mode server (`TrustedPaths.for_state`) plus the
-home directory's shell and Git startup files, and classifies the tool:
+`tomllib` and no pydantic (timing was measured on Windows, about 0.3 s per call, and has not
+been measured on the Mac), builds the same protected set as the file-mode server
+(`TrustedPaths.for_state`) plus the home directory's shell and Git startup files (`.zshrc`,
+`.zprofile`, `.zshenv`, `.zlogin`, `.zlogout`, bash, csh, and fish startup files,
+`.gitconfig`, `.config/git`), and classifies the tool:
 
-- **change**: the target's real path (links and junctions resolved, Windows' short names
-  expanded) is refused if it is protected, except Claude Code's memory
-  (`~/.claude/projects/*/memory`) and plans (`~/.claude/plans`); if any component is
-  repository metadata or a credential directory; if it is a project's
-  `.claude/settings.json`, `.claude/settings.local.json`, or `.claude/hooks`; if the file
-  has more than one hard link; or, on Windows, if it is a network or device path, names an
-  alternate data stream, or has a component ending in a dot or space. Other `.claude`
-  contents, `.mcp.json`, `.vscode/tasks.json`, and credential-looking names are asked.
+- **change**: the target's real path (symlinks resolved, then compared case-folded and
+  NFD-normalized, see [The trusted runtime](#the-trusted-runtime-trustedpy)) is refused if it
+  is protected, except Claude Code's memory (`~/.claude/projects/*/memory`) and plans
+  (`~/.claude/plans`); if any component is repository metadata or a credential directory; if
+  it is a project's `.claude/settings.json`, `.claude/settings.local.json`, or
+  `.claude/hooks`; or if the file has more than one hard link (checked with `stat` on the real
+  path as it is on disk). Other `.claude` contents, `.mcp.json`, `.vscode/tasks.json`, and
+  credential-looking names are asked.
 - **read**: Claude Code's login token is refused; credential-looking files and directories
   are asked.
-- **command**: asked by default; with `commands = "claude"`, asked only when its text names
-  a protected location or a marker such as `.claude`, `hookspath`, or `schtasks`.
+- **command**: asked by default; with `commands = "claude"`, asked when its text names a
+  protected location or a marker such as `.claude` or `hookspath`, or when
+  `gui_commands.scan` finds that it can drive the screen, keyboard, or mouse directly or
+  cannot analyse it. The scan parses the command with `shlex` into simple commands, unwraps
+  wrappers (`env`, `sudo`, `xargs`, `timeout`, ...), re-parses `sh -c` and `eval` (to depth
+  4), compares program names (case-folded) with `GUI_PROGRAMS`, searches the text with
+  quotes and backslashes removed for GUI programs and APIs (`GUI_APIS`), and reads scripts
+  the command runs (up to 1 MiB). Substitution, a program chosen at run time, code from a
+  pipe, an unreadable script, PowerShell, or a failing scan count as uncertain, which asks.
+  A compiled program or imported code can still drive the GUI unseen; `"ask"` covers that.
+  In `"ask"` mode the question names what the scan found.
 - **other** (MCP tools, web, agents): no answer.
 
 A refusal is exit code 2 with the reason on stderr, which Claude Code documents as blocking
@@ -691,7 +750,7 @@ values redacted (`guard.redact`); contents and edit strings are never recorded.
 The guard runs from the **protected runtime**: `install` creates
 `~/.universal-ai-tools/runtime` (a virtual environment made by the base Python) and installs
 the package into it, non-editable; `setup` points the hook and the MCP registrations at its
-`python.exe`. That directory is inside the protected state directory, so the guard protects
+`bin/python`. That directory is inside the protected state directory, so the guard protects
 the code it runs, while the checkout stays editable. Updates replace only the package's own
 pure-Python files (`--force-reinstall --no-deps`), which works while hooks and servers run.
 
@@ -699,30 +758,41 @@ Limits: the guard cannot confine an approved command, which can change everythin
 protects. A project's settings can set `disableAllHooks` (Claude Code reads the value left
 after settings precedence); the guard refuses Claude's file tools that change project
 settings, but not a command or a manual edit. A managed settings file with
-`allowManagedHooksOnly` would close that, and needs an administrator. MultiEdit's and
+`allowManagedHooksOnly` would close that, and needs an administrator. The guard has been
+tested on the Mac by its test suite only; it has not yet been installed or used in a live
+Claude Code session on the Mac. MultiEdit's and
 NotebookEdit's input fields are not in Claude Code's hook documentation; the guard checks
 `file_path`, `notebook_path`, and `path` for every change tool, and treats an unknown
 built-in tool whose name contains `Edit` or `Write` as a change.
 
-### Controls by name and the emergency stop (`desktop/uia.py`, `desktop/stop.py`)
+### Controls by name and the emergency stop (`desktop/ax.py`, `desktop/stop.py`)
 
-`uia.py` is the UI Automation client (through `comtypes`, which generates the COM wrappers
-from Windows' `UIAutomationCore.dll` type library). One daemon thread joins COM's
-multithreaded apartment and keeps it, and the `IUIAutomation` object, alive; every call runs
-on a fresh daemon thread in that apartment and is waited for at most 10 s (inspection) or 5 s
-(actions), so a hung application, or a button whose handler opens a modal dialog, cannot
-block the server: a slow action is reported as sent but unfinished. `IUIAutomation2`
-connection and transaction timeouts are set too. `inspect` walks the control view depth first
-up to a limit and remembers each element under an integer handle; `Desktop` maps them to
-`e<n>` ids per inspection (at most 5 inspections kept; older ones release their elements).
-`act_on_element` re-reads the element (`element_state`) under the input lock and checks its
-process, enabled state, password flag, and supported actions before the pattern call.
+`ax.py` is the Accessibility client. `AXTree.inspect` walks a window's `AXChildren` depth
+first, bounded by the requested limit, depth 30, 6,000 nodes visited, and 4 s, with the app's
+messaging timeout set to 1 s (`AXUIElementSetMessagingTimeout`) so a hung app cannot hold the
+server. Unnamed layout elements (groups, scroll areas, split groups) are walked through but
+not listed. Roles map to the tools' vocabulary (`AXButton` button, `AXTextField` edit,
+`AXTextArea` document, `AXCheckBox` check box, `AXRow` list item, `AXTable` table, ...).
+Actions come from what each element supports: `AXPress` gives invoke (toggle for check boxes
+and radio buttons), a settable `AXSelected` gives select, settable `AXDisclosing` or
+`AXExpanded` give expand and collapse, a settable `AXValue` on a text role gives set_value,
+and a settable `AXFocused` gives focus. An `AXSecureTextField` is reported as a password
+field and is never read or set. Elements are remembered under integer handles; `Desktop` maps
+them to `e<n>` ids per inspection (at most 5 inspections kept; older ones release their
+elements). `act_on_element` re-reads the element (`element_state`) under the input lock and
+checks its process, enabled state, password flag, and supported actions before acting; an
+app that does not answer in time (`kAXErrorCannotComplete`) is reported as sent but
+unfinished. `read_table` reads `AXRows` and their cells, with headers from `AXColumns`.
 
 `stop.py`: the stop is a file in the state directory, so every server process sees it and it
-outlives a restart; the in-memory fallback covers an unwritable directory. `Desktop.target`,
-which every input action goes through, checks it and the pointer first.
+outlives a restart; the in-memory fallback covers an unwritable directory. Control+Option+Esc
+(the banner helper) and `universal-ai-tools input stop` latch it. `Desktop.target`, which every
+input action goes through, checks it first, and refuses unless the backend confirms the stop
+hotkey is held (`stop_hotkey_ready`); `type_text` checks it every few characters. The mouse is
+not watched (the corner and mouse-movement stops were removed on 2026-11-29 at the user's
+request), so the hotkey must work before any input runs.
 
-### Grants, the banner, and the stop hotkey (`desktop/grants.py`, `desktop/overlay.py`)
+### Grants, the banner, and the stop hotkey (`desktop/grants.py`, `desktop/banner.py`)
 
 A `ToolSpec` may carry `grant`, a function from its validated arguments to the id of an
 active grant covering the call (input tools: `Desktop.grant_for`, which resolves the target
@@ -732,21 +802,58 @@ for an `always_ask` or code-executing tool; a covered call is recorded as approv
 channel `grant` with the grant's id, then runs through the same handler checks as any other.
 `request_input_grant` is `always_ask`. Its handler, which runs only after approval, checks
 the programs against `allowed_processes` and the protected list, and the minutes against
-`max_grant_minutes`.
+`max_grant_minutes`, and against `SENSITIVE_GRANT_MINUTES` (5) when a program is sensitive.
+
+Sensitive apps (`desktop/sensitive.py`: browsers by bundle id and family prefix, mail,
+messaging, the App Store and finance apps, plus `[input] sensitive_processes`): `grant_for`
+receives the call's arguments and never covers a `consequential` action there (a click,
+`invoke_element` other than focus, `press_keys` with any key outside Tab, arrows, Home/End,
+Page Up/Down, Backspace, Delete, Escape, and `type_text` with a line break), nor any call
+whose arguments it was not given. `ToolSpec.ask_each_time` (`Desktop.needs_own_approval`)
+makes the gate treat `once_per_session` as `every_call` for such a call; if it raises, the
+call is asked.
 
 `GrantStore` keeps a process's grants in memory with a monotonic expiry and a wall-clock issue
 time. Revocation writes the wall-clock time to `grants-revoked` in the state directory; a grant
 issued earlier is void in every process. An unreadable file voids every grant.
 
-`overlay.py` runs one thread with a Windows message loop: a layered, click-through,
-no-activate, topmost, untitled popup that polls `Desktop.banner_text` every second, and a
-`RegisterHotKey` registration of Ctrl+Alt+Esc (retried every 5 s if another process holds it)
-whose message calls `Desktop.hotkey_pressed`, which stops input and revokes every grant.
+`banner.py`: AppKit windows and Carbon hot keys need an event loop on a process's main
+thread, and the server's main thread serves MCP, so the banner runs in a helper process.
+`BannerHost` (in the server, started by `MacBackend.start_overlay` when input is enabled)
+starts `python -I -m universal_ai_tools.desktop.banner`, sends it the text of
+`Desktop.banner_text` as JSON lines on stdin about once a second, and reads lines from its
+stdout: exactly `hotkey` calls `Desktop.hotkey_pressed`, which stops input and revokes every
+grant; `held` and `unheld` say whether the helper holds the hotkey, and the helper's exit
+counts as unheld (`BannerHost.wait_held`, which `MacBackend.stop_hotkey_ready` waits on for
+up to 5 s). When the helper exits, the host closes both pipes and reaps it. The helper is an
+accessory app (no Dock icon, never active) that shows a borderless, non-activating `NSPanel`
+at the status window level, ignoring mouse events, on every Space, at the top centre of the
+main screen, and registers Control+Option+Esc with Carbon's `RegisterEventHotKey`: macOS
+reports only that combination, so no other keystroke is seen and no permission is needed.
+Only one process can hold the hotkey (both clients may run a helper); one that cannot register
+retries every 5 s. The helper quits when its stdin closes, that is, when the server exits. If
+it cannot start or cannot hold the hotkey, input is refused, because there would be no stop.
+
+### Opening apps (`desktop/launch.py`)
+
+`launch_app` opens an app listed in `[input] launchable`, by bundle identifier, and nothing
+else. Terminals, script editors, Automator, Shortcuts, System Settings, Activity Monitor,
+Keychain Access, Disk Utility, Finder, password managers, Claude, and editors are refused
+(`REFUSED_BUNDLES`) whatever the list says. Every copy Launch Services knows for the
+identifier is considered, each by its real location (symlinks resolved): it must be an `.app`
+folder in `/Applications` or `/System/Applications`, its `Info.plist` must carry the requested
+identifier, and its code signature must be valid and issued by Apple (`SecStaticCodeCreate
+WithPath`, requirement `anchor apple generic`, checking all architectures and nested code):
+an admin user's programs can write to `/Applications` without a password, so the location
+alone proves nothing. The app is opened with no documents and no arguments through
+`NSWorkspace.openApplicationAtURL_configuration_completionHandler_`, as if from the Dock, and
+never waited for. Every launch needs approval (`always_ask`).
 
 ### Client registration (`clients.py`, `cli.py`)
 
 Never imported by the server. `setup` writes the config file (diff shown, backup kept), plans
-the Claude Desktop change as a full before/after text, refuses JSON that is invalid or not an
+the Claude Desktop change (`~/Library/Application Support/Claude/claude_desktop_config.json`)
+as a full before/after text, refuses JSON that is invalid or not an
 object, backs up, re-reads before writing (refusing if the file changed meanwhile), and
 writes atomically. Claude Code is changed only through `claude mcp add-json --scope user`;
 `~/.claude.json` is only read, to detect existing and shadowing `local` registrations.
@@ -773,11 +880,10 @@ neither is implemented or enforced today:
   workspace**. A hard link does not change a file's owner or permissions, so a linked file
   stays unreadable to the server only when its permissions already deny that account. Any
   file the account can read (world- or group-readable, or granted by an ACL) remains
-  exposed. On Linux, `fs.protected_hardlinks=1` also stops users from linking files they
-  neither own nor can read and write.
+  exposed.
 - **Filesystem isolation.** This is effective **only if no hard link can cross the security
-  boundary**: the workspace must sit on a filesystem, or btrfs subvolume, that holds no file
-  the server must not read. A hard link cannot cross filesystems (`EXDEV`), so a link inside
+  boundary**: the workspace must sit on a volume (for example a separate APFS volume or a disk
+  image) that holds no file the server must not read. A hard link cannot cross filesystems (`EXDEV`), so a link inside
   the workspace can then only point at another workspace file. A container or a bind mount
   does **not** solve this on its own. A bind mount shows part of the same filesystem, so a
   link can be created through any other path to it, and a linked file is the same file in
@@ -836,8 +942,8 @@ Per-capability gating and an audit log of authorized and denied calls now exist 
 - `AppConfig` is a frozen pydantic model with `extra="forbid"`, so unknown settings are
   errors rather than silently ignored.
 - Workspace validation: the path must be absolute, exist, and be a directory. It is
-  resolved (symlinks followed) first, and then refused if it is a filesystem or drive
-  root, the home directory, or any parent of the home directory. There is **no default**;
+  resolved (symlinks followed) first, and then refused if it is the filesystem root, the
+  home directory, or any parent of the home directory. There is **no default**;
   the user must name the workspace. The resolved path becomes the `Workspace` root.
 - Validation failures raise `ConfigError`, whose message names the offending environment
   variable and does not echo unrelated input.
@@ -848,8 +954,8 @@ Per-capability gating and an audit log of authorized and denied calls now exist 
 
 **Assets.** The user's files, accounts, and machine; whatever is on the screen.
 
-**Trusted.** The human at the PC; the Claude client's process and its approval UI; this
-package's code; the user's Windows account. **Untrusted.** Everything Claude reads through
+**Trusted.** The human at the Mac; the Claude client's process and its approval UI; this
+package's code; the user's macOS account. **Untrusted.** Everything Claude reads through
 these tools (file names and contents, command output, window titles, screen content) and,
 through it, the model's requests: a web page or file can try to steer Claude (prompt
 injection). The model is treated as able to request anything its tools allow.
@@ -858,16 +964,16 @@ injection). The model is treated as able to request anything its tools allow.
 | --- | --- | --- |
 | Injected text makes Claude change, run, or type something harmful | Every consequential call needs a human's approval showing exactly what will happen; outputs are labelled untrusted and control characters escaped | A human who approves without reading. Approval is only as good as the attention behind it |
 | Claude approves its own action | Approval goes to a human-facing dialog, never back to the model; input is refused while any approval dialog is open, and to Claude's, terminals', and editors' windows | A client that auto-answers elicitation. Claude Code headless cancels (verified); other clients unverified |
-| Escaping the workspace with file tools | Pinned traversal, link and junction refusal, real-path and 8.3-alias checks, hard-link refusal, policy on both ends of a move | The documented Linux hard-link race ([Known limitations](#known-limitations)) |
-| Rewriting its own permissions or log | Config file, its directory, and the audit log must be outside the workspace and are protected locations; workspace may not contain Claude's settings; no tool runs commands | A GUI action in an allowed application can edit them, as the user could |
+| Escaping the workspace with file tools | Pinned `openat`/`O_NOFOLLOW` traversal, link refusal, `F_GETPATH` real-path checks (fail closed), hard-link refusal, policy on both ends of a move, `RENAME_EXCL` moves | The hard-link race against a concurrent attacker ([Known limitations](#known-limitations)) |
+| Rewriting its own permissions or log | Config file, its directory, and the audit log must be outside the workspace and are protected locations, compared case-folded and NFD-normalized; workspace may not contain Claude's settings; no tool runs commands on the Mac | A GUI action in an allowed application can edit them, as the user could |
 | Rewriting its own code (the workspace contains the checkout, the virtual environment, or a directory on the import path) | `trusted.TrustedPaths`, refreshed before every check: the package directory, every loaded module's location (including later imports), every `sys.path` entry (including later ones), every directory a `.pth` file names, editable-finder mappings, the user site directories, the Python prefixes and interpreter directory, the config, audit log, and Claude's settings, all as real paths; `Workspace` refuses to create, change, or move anything at or below them (lexically and on the real path of what it opened) and to move a directory containing one; the server refuses to start where it would import from the current directory | A location only future code would import from; a confusable but different path that the user approves; another program, or Claude Code's own tools |
 | Approving something other than what runs | The prompt shows every value in full and exactly, or the call is refused as too large; the call runs from the canonical arguments that were shown, and a deferred answer is bound to their digest by a single-use nonce | A client that cuts a long prompt it was sent (unverified for Claude Code and Claude Desktop); Unicode confusables and canonically equivalent spellings (`é` and `e` + U+0301) look alike |
-| Running arbitrary code | General command execution is disabled and cannot be turned on; no tool can execute code; any future `EXECUTE` tool needs a fresh approval per call; file tools cannot write to Startup or PowerShell profile folders | A file the user later runs; GUI input to an allowed application that can itself run commands |
-| GUI input launching programs (Run box, address bar, Start) | Explorer, taskbar, Start, search, and the Windows key refused | Any allowed application that can itself run commands |
-| Privilege escalation | Server refuses input when elevated; it starts no processes; no input to elevated windows | None known within this design |
-| Background or leftover processes | The server starts no processes | None within this design |
+| Running arbitrary code | General command execution on the Mac is disabled and cannot be turned on; commands run only in a Docker container, each approved; any `EXECUTE` tool needs a fresh approval per call; file tools cannot write to LaunchAgents, LaunchDaemons, login items, or Folder Action scripts | A file the user later runs; GUI input to an allowed application that can itself run commands; a Docker or kernel escape |
+| GUI input launching programs (Spotlight, Finder, the Dock, Terminal) | Those apps refused by bundle identifier; Cmd+Space and other system shortcuts refused; `launch_app` opens only listed, Apple-signed apps in `/Applications` or `/System/Applications` | Any allowed application that can itself run commands |
+| Privilege escalation | Server refuses terminal and input when running as root; no `sudo`-like program can be listed; no input to windows of root or other users' processes | None known within this design |
+| Background or leftover processes | The server starts only its banner helper (which exits with it), approved `launch_app` apps, and Docker; the kept terminal module kills its process group and recorded descendants | None within this design |
 | Secrets leaking into logs | The audit log never stores file contents, search patterns, typed text, output, or screenshots; credential-looking command arguments are redacted; the child gets an allowlisted environment | A secret in a command argument that the name rule does not recognise is recorded |
-| The two clients acting at once | Machine-wide input mutex; one command at a time per process; append lock on the audit log | Two commands from the two clients can run at the same time |
+| The two clients acting at once | Input lock shared by all server processes (`flock`); one command at a time per process; append lock on the audit log | Two sandbox commands from the two clients can run at the same time |
 
 ## Dependencies
 
@@ -875,15 +981,17 @@ injection). The model is treated as able to request anything its tools allow.
 | ------------------- | ------------------------------------------------------------ |
 | `mcp` (>=2.3, <3)   | Official MCP Python SDK: server, stdio transport, test client |
 | `pydantic` (>=2.12) | Config validation and tool output models (also used by `mcp`) |
+| `pyobjc-framework-Quartz`, `-ApplicationServices`, `-Cocoa`, `-Security` (>=12, <14) | Windows, screenshots, and events; Accessibility; AppKit (apps, the banner); code signatures. Imported only when the screen or input tools are enabled |
 | `pytest` (dev)      | Test runner; async tests use anyio's bundled pytest plugin   |
 | `ruff` (dev)        | Lint and formatting                                          |
 | `mypy` (dev)        | Strict static type checking                                  |
 
 There is no model-provider SDK and no network client: the package never calls a model API.
-The terminal, screen, and input layers use only the standard library (`subprocess`,
-`ctypes`, `zlib`). The filesystem tools use only the standard library (`os`, `stat`, `re`, `ctypes` and
-`msvcrt` on Windows, `fcntl` on macOS). The build backend is `hatchling`. The version is
-defined once, in `universal_ai_tools.__version__`.
+The filesystem tools use only the standard library (`os`, `stat`, `re`, `fcntl`, and `ctypes`
+for `renameatx_np`). The approval alert uses `ctypes` into CoreFoundation, and the terminal
+uses `ctypes` into `libproc`, so neither needs PyObjC. Python 3.13 is required (installed on
+the development Mac with `uv`). The build backend is `hatchling`. The version is defined
+once, in `universal_ai_tools.__version__`.
 
 ## Testing strategy
 
@@ -892,43 +1000,43 @@ defined once, in `universal_ai_tools.__version__`.
   covers:
   - normal, empty, and missing cases
   - absolute and `..` paths
-  - symlinks, and directory junctions where symlinks need privileges (Windows)
+  - symlinks (macOS needs no privilege for them, so every symlink test runs)
   - binary, invalid UTF-8, and oversized files
   - every truncation reason
   - permission errors, simulated by wrapping `_open_file` and `_scan_entries`, plus real
     permission bits on POSIX
   - for `write_file`: exact bytes on disk (Unicode, `\n`/`\r\n`/`\r`, no added BOM), UTF-8
     byte counts, the 1 MiB boundary in ASCII and multibyte text, refusal of every kind of
-    existing target, cleanup after write, flush, and interrupt failures, Windows share mode
-    locking, POSIX cleanup that refuses to remove a replacement file, and excluded locations
+    existing target, cleanup after write, flush, and interrupt failures, cleanup that refuses
+    to remove a replacement file, and excluded locations
+  - an unreadable real path (`F_GETPATH` made to fail) and a real path longer than 1,024 bytes
+    both refused
 - **Policy.** `tests/test_policy.py` runs each rule on a real filesystem through every tool:
   - every sensitive name and every allowed exception, through `read_file`, `search_files`,
     `write_file`, and `list_files`
   - `.git`, `.hg`, and `.svn` as directories and as files, nested, in other letter cases, and with
     trailing characters
   - sensitive directories, excluded directories, and hard links
-  - symlinks, junctions, and 8.3 aliases of files, directories, and metadata, with a control
-    showing an ordinary alias still works
+  - symlinks to files, directories, and metadata
   - **real races:** wrappers around `_open_child`, `_open_file`, `_scan_entries`, and
     `_create_new_file` change the disk at the moment between a check and its use, swapping a
-    file or a parent directory for a symlink, junction, hard link, or other file
-  - proof on Windows that every pinned component refuses a rename, and that a pin ends with the
-    call
+    file or a parent directory for a symlink, hard link, or other file
   - the response limit at and just beyond the exact boundary, and in bytes rather than characters
-  - no leaked descriptors or handles, on success or refusal
-  - escaping, labels, and undecodable file names
+  - no leaked descriptors (counted through `/dev/fd`), on success or refusal
+  - escaping and labels, and that APFS refuses undecodable file names
 - **No child processes.** `tests/test_no_subprocess.py` records process creation with Python audit
   hooks while every tool is called, in-process and in a real server process whose hook is
   installed before anything else is imported. Each recorder has a control showing it does fire.
   Audit hooks see Python's own process APIs, and a test also parses this package's source and
-  refuses any such API. Native code inside a dependency, or a direct OS call through `ctypes`,
-  would be seen by neither. `ctypes` is used only for the file APIs in `workspace.py`, which was
-  checked by reading it, so this is evidence for the calls that ran and not a guarantee.
+  refuses any such API, except in the modules allowed to start processes (`terminal.py`,
+  `clients.py`, `desktop/launch.py`, `desktop/banner.py`, `sandbox.py`), each imported only when
+  its capability is on. Native code inside a dependency, or a direct OS call through `ctypes`,
+  would be seen by neither, so this is evidence for the calls that ran and not a guarantee.
 - **Races against a second process.** `tests/test_races.py` starts a real process. Deterministic
   tests have it act while a call holds a directory or file. Concurrent tests run
   `tests/race_attacker.py` in a loop while the tools run, replacing a parent directory with a
-  link, or a file with a symlink, a hard link, or another file. On Linux it also swaps names
-  atomically with `renameat2(RENAME_EXCHANGE)`. Each run that can has a control: a naive
+  link, or a file with a symlink, a hard link, or another file. It also swaps names
+  atomically with macOS's `renameatx_np(RENAME_SWAP)`. Each run that can has a control: a naive
   check-then-open reader, with its gap deliberately widened, in the same loop. If the control
   never reads the outside file, the run does not pass. A control shows that the attacker changes
   the disk between a check and a use, not that it reached every window in the hardened code.
@@ -967,7 +1075,7 @@ defined once, in `universal_ai_tools.__version__`.
   round-trips, and the former API-agent variables are refused without echoing their values.
 - **Gate and approval.** `tests/test_gate.py`, over both MCP protocol generations with the SDK
   client: an approved write runs, and deny, decline, cancel, a wrong value, an extra field, and
-  empty content all refuse; read-only tools never ask; the Windows dialog when the client cannot
+  empty content all refuse; read-only tools never ask; the Mac dialog when the client cannot
   ask (yes, no, dismissed); `desktop_dialog` and `client` channels never substitute for each
   other; no channel fails closed; silence is no; `once_per_session` asks once, expires, and a
   denial grants nothing; a deferred answer for different arguments, a replay, and a forged
@@ -975,33 +1083,48 @@ defined once, in `universal_ai_tools.__version__`.
   does not run; environment mode is unchanged.
 - **File changes.** `tests/test_file_actions.py`: exact-count edits, CRLF handling, atomic
   replacement with no leftovers, every refusal (sensitive, metadata, excluded, `..`, binary,
-  oversized), hard links, symlinks, junctions, and 8.3 aliases; directory creation; moves that
-  never overwrite, never move into themselves, never cross a junction, and leave the tree
-  unchanged when refused.
-- **Terminal.** `tests/test_terminal.py`: resolution to absolute paths, shells and admin tools
-  refused by name and by path, programs and PATH entries inside the workspace refused, batch
-  files refused, the schema offering only configured programs, exit codes and output, no
-  shell interpretation, the working directory confined, the environment filtered, output caps,
-  escaping, NUL arguments refused, a child process killed on timeout, on normal exit, and on
-  cancellation, one command at a time, and the approval text.
+  oversized), hard links, and symlinks; directory creation; moves that never overwrite, never
+  move into themselves or out through a directory symlink, and leave the tree unchanged when
+  refused; a rename that only changes case.
+- **Terminal.** `tests/test_terminal.py`: resolution to absolute paths, a symlinked program
+  keeping its listed name, shells, launchers, and admin tools refused by name, by path, and
+  through a symlink, `#!` scripts whose interpreter is a shell or launcher refused (and one run
+  by an interpreter accepted), files that are neither program nor script refused, programs and
+  PATH entries inside the workspace refused, the schema offering only configured programs, exit
+  codes and output, no shell interpretation, the working directory confined, the environment
+  filtered, output caps, escaping, NUL arguments refused, a child process killed on timeout, on
+  normal exit, and on cancellation, a descendant that calls `setsid` still stopped, one command
+  at a time, and the approval text.
+- **macOS specifics.** `tests/test_macos.py`: only the alert's "Allow" response approves;
+  `DialogHandle` closing before opening, closing once, and never after release, including from
+  two threads; protected paths equal under case and Unicode normalization; a reused process id
+  (same id, other start time) is never killed; `libproc` children and start times are read.
+  `tests/test_banner_ax.py`: the banner host's pipe protocol with a stand-in helper, a helper
+  that cannot start, only the exact `hotkey` line counts, the hotkey named the same everywhere,
+  and the Accessibility role vocabulary.
 - **Screen and input.** `tests/test_desktop.py`, against a fake desktop: PNG encoding, capture
   scaling and coordinate mapping, escaped titles, every protected window refused for every
   input tool, `allowed_processes`, no input while an approval dialog is open or another
   process holds the input lock, clicks only on the named window under the point, stale and
-  unknown screenshots refused, typing stopped when the focus moves, refused keys, typed text
-  shown for approval but never audited. One Windows test reads a real 16x9 screenshot.
+  unknown screenshots refused, typing stopped when the focus moves, refused keys and
+  shortcuts, typed text shown for approval but never audited, protected apps by bundle
+  identifier (Claude, Codex, terminals, VS Code, JetBrains, Finder, UserNotificationCenter) and
+  non-normal windows refused. One test reads real facts from the Mac backend (screen bounds,
+  cursor, the input lock, and, when Screen Recording is allowed, a 16x10 capture); nothing is
+  clicked or typed by the suite.
 - **File-mode server.** `tests/test_file_mode_server.py`: each capability adds exactly its tools,
   annotations match risks, instructions put Claude in charge, screenshots arrive as MCP image
   content, input runs only after approval, and a search-then-write task over real stdio
   subprocesses on both protocol generations, approved and denied.
 - **Processes.** `tests/test_no_subprocess.py` keeps the audit-hook and source-scan evidence:
-  every module except `terminal.py` and `clients.py` is scanned for process APIs; in file mode
-  no process starts, even with the terminal forced on in code (no `run_command` exists then
-  either); and `terminal.py`, `clients.py`, and `cli.py` are never imported by the server.
+  every module except the allowed five is scanned for process APIs; in file mode no process
+  starts, even with the terminal forced on in code (no `run_command` exists then either); and
+  `terminal.py`, `clients.py`, `cli.py`, `desktop/launch.py`, and `desktop/banner.py` are not
+  imported by a server that does not need them.
 - **Client registration.** `tests/test_clients.py`: the Claude Desktop merge keeps every other
   setting, backs up, is idempotent, replaces a stale entry, never overwrites invalid JSON or a
-  file changed since planning, and prefers the Store build's location; Claude Code's settings
-  are read and never written; `setup --dry-run` changes nothing; `setup --yes` and `config
+  file changed since planning, and finds it in `~/Library/Application Support/Claude`; Claude
+  Code's settings are read and never written; `setup --dry-run` changes nothing; `setup --yes` and `config
   enable` write a valid config with a backup.
 - **Mutation check.** `tests/mutation_check.py` (optionally limited to named source files)
   removes one safeguard at a time from a scratch copy and reports how each mutant ended: killed by an assertion, by an expected exception that
@@ -1014,71 +1137,70 @@ defined once, in `universal_ai_tools.__version__`.
   `UNIVERSAL_AI_TOOLS_STRICT_SECURITY_TESTS=1`, which CI sets.
 - **Import hygiene.** A fresh import must not construct or run the server, change logging
   handlers, or write to stdout.
-- **Type checks.** Platform-specific branches are type-checked with
-  `mypy --platform linux` and `--platform darwin` as well as on the host platform.
+- **Type checks.** `mypy --strict` on macOS, over `src` and `tests`. PyObjC has no type
+  information, so its modules are typed as `Any`.
 
 ## Verification status
 
-Passing tests show what happened on the systems below, for the cases written. They are not
-a proof, and this section keeps the different kinds of evidence apart. Type checks are not
-runtime evidence: `mypy --platform darwin` passing says nothing about how the code behaves on
-macOS.
+Passing tests show what happened on the system below, for the cases written. They are not
+a proof, and this section keeps the different kinds of evidence apart.
 
 **Where it has run**
 
 | Environment | Filesystem | State |
 | ----------- | ---------- | ----- |
-| Windows 11, Python 3.13 | Local NTFS | Run |
-| Linux under WSL2 (Ubuntu 24.04), Python 3.13 | ext4 | Run |
-| GitHub Actions, Ubuntu and Windows | | Not run for Milestone 6 |
-| macOS | APFS, HFS+ | **Never run; not supported** |
-| Any platform | ReFS, FAT, exFAT, SMB, NFS, btrfs, overlayfs, ZFS, tmpfs | Not tested |
-| Windows | Dehydrated OneDrive or other cloud placeholders | Not tested |
+| macOS 26.6, Apple Silicon, Python 3.13.18 | APFS (case-insensitive) | Run: 1,911 tests pass, 2 skipped (Docker engine not running; the case-sensitive-volume rename) |
+| macOS on Intel, older macOS versions | | Not run |
+| Case-sensitive APFS, HFS+, external or network volumes, iCloud placeholders | | Not tested |
+| GitHub Actions (`macos-latest`) | | Workflow updated, **not run yet** |
+| Linux, Windows | | Not supported (Windows support was removed on 2026-11-27) |
+
+**Mutation check** (`tests/mutation_check.py`, each mutant removes one safeguard and must make a
+test fail). Stage 1 (the core): 253 of 256 killed at first; the two real gaps it found were
+fixed (a test that passed by coincidence while a symlink was moved, and a test that killed the
+test runner instead of failing), and a redundant check in `launch.py` was removed. One mutant
+remains unresolved: "concurrent attacker reaches a walk that follows links". It removes
+`O_NOFOLLOW`, the identity check, and the real-path checks together, and on macOS the race test
+it relies on did not observe an escape in its time budget: the test stops about two seconds
+after its deliberately widened control leaks, and the window between the remaining `lstat`
+check and the open is microseconds. The same weaknesses are caught deterministically by the
+killed mutants "directory walk follows symlinks and skips the identity check" and "directory
+link is not inspected". Desktop files (`desktop/tools.py`, `grants.py`, `launch.py`, `stop.py`,
+`banner.py`): 61 of 61 killed. The Accessibility client (`ax.py`) and the backend (`macos.py`)
+have no mutants: they need a real desktop and were checked live.
 
 **How each kind of claim is supported**
 
 | Claim | Evidence |
 | ----- | -------- |
-| Name, metadata, hard-link, and link rules across all tools, with no concurrent change | Tested on real files on NTFS and ext4 |
-| **NT file symlinks (`IO_REPARSE_TAG_SYMLINK`) on Windows** | **Not tested.** Needs Developer Mode or an elevated run. On the development PC 16 tests skip (`SECURITY COVERAGE MISSING`), and the mutant "file open follows reparse points (Windows)" cannot be tested. The same tests run on ext4. WSL-created links (tag `0xA000001D`) were refused once by hand, and one handle check is simulated, but neither is an NT symlink |
-| **Concurrent parent replacement through a junction** (`test_races.py::test_concurrent_parent_replacement_never_escapes[junction]`) | **Not verified: outstanding.** The run is skipped whenever its control reader never catches the attacker mid-swap, which on Windows is most runs, because the attacker's renames are mostly refused while files in the directory are open. The pinning it should show is covered deterministically (`test_other_process_cannot_move_or_delete_pinned_directories`) and concurrently for listings (`test_concurrent_parent_replacement_is_blocked_by_the_listing_alone`). Proposed replacement: force the interleaving instead of hoping for it, by pausing each tool at the point after a component is checked (a hook on `_Directory.descend` / `_open_file`), performing the swap from a second process at exactly that point, and requiring the swap to be refused or the result to hold nothing from outside; the control is the same forced swap against a naive check-then-open reader, which must then read the outside file |
-| **Claude Code's built-in tools** | **Checked by the guard, when it is installed** (`guard.py`): refusals, forced questions, and audit records are tested in `test_guard.py` against real paths and as a real `-I` process. **Not yet verified in a live Claude Code session.** Commands that you approve are not confined |
-| 8.3 aliases | Tested on real aliases on NTFS |
-| Junctions | Tested on real junctions on NTFS |
-| A pinned directory refuses rename, replace, and delete | Tested from a second process on NTFS |
-| A swap of a pinned directory does not redirect a read, listing, or write | Tested from a second process on ext4 |
-| No outside content under concurrent parent-directory swaps | Not seen under load, with a control, on ext4 (symlink, atomic exchange) and NTFS (junction). Not a proof |
-| No outside content under concurrent file-symlink swaps | Not seen under load, with a control, on ext4. Not tested on NTFS |
-| No outside content under concurrent hard-link swaps | **Fails on ext4; see the open defect.** Not seen on NTFS under load, with a control. Not a proof |
-| A concurrent read is never torn | Not seen on ext4 or NTFS, under whole-file replacement |
-| Races at one exact moment | Forced inside one process, by real changes on disk at that moment |
-| No child process | Audit hooks and a source scan. Does not cover native code in dependencies |
-| Response and path limits | Tested at and beyond the boundary, in compact JSON. Wire size read from the SDK source, not measured |
-| `openat` chain matching `openat2` | Reasoning only |
-| Swaps above the workspace root being caught by the real-path checks | Reasoning only |
-| Windows volume mount points being refused | Inferred from their reparse tag; no real mount point tested |
-| Linux refusing when a real path cannot be read | Tested on ext4: a real path over 4,095 bytes, and `/proc` made unreadable by a test double. Not run on a system with no `/proc` mounted |
-| Platforms without `dir_fd` | Code exists; never run |
-| POSIX cleanup race and hard kill mid-write | Reasoning only |
-| Sharing conflicts with other programs on Windows | Reasoning only, apart from the pinning tests above |
-| No child process | Audit hooks and a source scan, in environment mode and in file mode, with the terminal forced on in code; `terminal.py` is never imported. Does not cover native code in dependencies |
-| Command execution cannot be turned on | Config file, `setup`, `config`, a forced `ServiceConfig`, and a real process: `test_fail_closed.py`, `test_file_mode_server.py`, `test_no_subprocess.py` |
+| Name, metadata, hard-link, and link rules across all tools, with no concurrent change | Tested on real files on APFS, including real symlinks |
+| A swap of a pinned directory does not redirect a read, listing, or write | Tested from a second process on APFS |
+| No outside content under concurrent parent-directory and file-symlink swaps | Not seen under load, with a control, on APFS (symlink and atomic `RENAME_SWAP`). Not a proof |
+| No outside content under concurrent hard-link swaps | Not seen on APFS under load. Not a proof; reproduced on Linux earlier |
+| Refusal when the real path cannot be read | Tested: `F_GETPATH` made to fail, and a real path over 1,024 bytes |
+| Moves never overwrite; case-only renames | Tested on APFS through `renameatx_np(RENAME_EXCL)` |
+| Protected locations under another case or Unicode spelling | Tested through `Workspace` and the guard (`~/.CLAUDE`, `.ZSHRC`, `GATE.PY`, composed and decomposed accents) |
+| No child process outside the allowed modules | Audit hooks and a source scan. Does not cover native code in dependencies |
+| Command execution on the Mac cannot be turned on | `test_fail_closed.py`, `test_file_mode_server.py`, `test_no_subprocess.py` |
+| The kept terminal module | Tested on macOS outside the server, including a `setsid` descendant stopped and a reused process id spared |
 | Approval over both MCP protocol generations | Tested in process with the MCP SDK's client, and over real stdio subprocesses |
-| Approval with Claude Code | **Live:** Claude Code 2.1.319 negotiates 2026-07-28 and declares elicitation; headless `claude -p` cancels the question and the write is refused. **Interactive approval not yet observed** |
+| Approval with Claude Code | Earlier (Windows): Claude Code 2.1.319 headless cancels the question and the write is refused. **Interactive approval not yet observed** |
 | Approval with Claude Desktop | **Not tested** |
-| Windows approval dialog | Logic tested with a stand-in; the real dialog was not shown in automated tests |
-| `edit_file`, `create_directory`, `move_path` | Tested on NTFS: refusals, junctions, hard links, 8.3 aliases, atomic replacement, no overwrite. File-symlink cases need Developer Mode |
-| `run_command` | **Disabled**. The kept module is still tested on Windows 11, outside the server: program resolution and refusals, no shell, environment filter, output caps, escaping, time limit, children killed on exit, timeout, and cancellation, one at a time |
-| Screen capture | Real capture and window listing on Windows 11 (1920x1080 at 150 %); safeguards with a fake backend |
-| Mouse and keyboard input | **Safeguards tested only against a fake backend. No real input has been sent by tests** |
-| Claude Code end to end | **Live:** a read-only task typed into headless Claude Code was planned by Claude and carried out through `list_files` and `search_files`, with no API key |
-| Setup and doctor | Config writing and Claude Desktop JSON merge tested on temporary files; `doctor` live handshake run |
+| Mac approval alert | **Live:** shown and withdrawn after 3 s, counting as dismissed. The button mapping is tested as a pure function. **A person clicking "Allow" and "Don't Allow" has not been observed yet** |
+| Claude Code end to end | **Live on the Mac:** a read-only task typed into headless Claude Code 2.1.332 was planned by Claude and carried out through `list_files` and `search_files`, with no API key; the audit log recorded each call (MCP 2026-07-28, elicitation declared) |
+| Claude Desktop end to end | **Not tested.** `setup --dry-run` found its config in `~/Library/Application Support/Claude` |
+| Setup and doctor | `doctor` run on the Mac with a scratch config: 0 failures, live MCP handshake; the real install, registrations, and guard **not yet done on the Mac** |
+| Screen capture and window list | **Live:** real windows listed with titles; a screenshot of the whole display in true colour, scaled from 1,470 points |
+| Mouse and keyboard input | **Live, in TextEdit, through the safety layer:** `launch_app` (Apple signature verified), Cmd+N, 86 characters typed and read back exactly, a click aimed from a screenshot and typing after it, and input to the Codex window refused. The automated suite sends no real input |
+| Controls by name | **Live, in TextEdit:** 39 controls listed with names and actions, the text area read, `set_element_value` replacing the text and read back; toggles recognised |
+| Banner and stop hotkey | **Live:** the banner shown at the top centre above other windows; a physical Control+Option+Esc stopped input and ended a grant (2026-11-29) |
+| `launch_app` trust rules | Tested with fake bundles (outside the trusted folders, unsigned, another identifier, a symlink) and live with TextEdit, Calculator, Terminal (refused), and Docker on the Desktop (refused) |
+| Sandbox | Tested with the suite; the live Docker test skipped because the Docker engine was not running |
 
 **Races not tested:** mount or unmount during a call, a filesystem that changes underneath the
-server without normal rename semantics (network shares), and several attackers at once. Windows
-pinning was tested against rename, replace, and delete from another process, not against
-privileged tools or a kernel driver. A process with the same user's rights can always
-change files by other means, such as editing a file before the server reads it.
+server without normal rename semantics (network shares), and several attackers at once. A
+process with the same user's rights can always change files by other means, such as editing a
+file before the server reads it.
 
-The documented limits on secrets, prompt injection, bind mounts, and cloud placeholders are in
+The documented limits on secrets, prompt injection, mounts, and cloud placeholders are in
 [Known limitations](#known-limitations).

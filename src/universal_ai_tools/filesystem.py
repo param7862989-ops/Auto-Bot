@@ -89,9 +89,7 @@ class FileEntry(BaseModel):
         description="Path relative to the workspace root, with '/' separators. Unsafe "
         "characters in a name are shown as escapes, so such a name cannot be used as a path."
     )
-    type: EntryType = Field(
-        description="'symlink' covers symlinks and Windows junctions; they are never followed."
-    )
+    type: EntryType = Field(description="'symlink' entries are never followed.")
     size_bytes: int | None = Field(description="Size for regular files; null otherwise.")
 
 
@@ -139,7 +137,7 @@ class SearchMatch(BaseModel):
 class SearchSkips(BaseModel):
     excluded_directories: int = Field(description="Excluded directories not searched.")
     unreadable_directories: int = Field(description="Directories that could not be listed.")
-    symlinks: int = Field(description="Symlinks and junctions, which are never followed.")
+    symlinks: int = Field(description="Symlinks, which are never followed.")
     sensitive_files: int = Field(
         description="Files the policy denies: credential-like names such as .env or *.pem, "
         "and repository metadata such as a .git file."

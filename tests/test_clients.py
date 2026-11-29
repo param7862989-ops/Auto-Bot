@@ -108,17 +108,12 @@ def test_a_desktop_config_changed_after_planning_is_not_written(
     assert json.loads(path.read_text(encoding="utf-8")) == {"changed": True}
 
 
-def test_the_store_build_location_is_preferred(tmp_path: Path) -> None:
-    local = tmp_path / "Local"
-    store = local / "Packages" / "Claude_abc123" / "LocalCache" / "Roaming" / "Claude"
-    store.mkdir(parents=True)
-    (tmp_path / "Roaming" / "Claude").mkdir(parents=True)
+def test_claude_desktop_config_is_in_application_support(tmp_path: Path) -> None:
+    assert clients.desktop_config_path(tmp_path) is None  # not installed
+    folder = tmp_path / "Library" / "Application Support" / "Claude"
+    folder.mkdir(parents=True)
 
-    found = clients.desktop_config_path(
-        {"LOCALAPPDATA": str(local), "APPDATA": str(tmp_path / "Roaming")}
-    )
-
-    assert found == store / "claude_desktop_config.json"
+    assert clients.desktop_config_path(tmp_path) == folder / "claude_desktop_config.json"
 
 
 def test_code_registrations_are_read_not_written(tmp_path: Path, entry: dict[str, object]) -> None:
