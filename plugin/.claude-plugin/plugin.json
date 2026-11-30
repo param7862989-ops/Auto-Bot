@@ -1,0 +1,11 @@
+{
+  "name": "universal-ai-tools",
+  "displayName": "Universal AI Tools",
+  "version": "0.1.0",
+  "description": "Operate this Mac safely through the Universal AI Tools MCP server: skills for desktop apps, files, the browser, research, and documents, two specialist agents, and the Claude Code guard.",
+  "author": { "name": "paramthakkar24-sudo" },
+  "repository": "https://github.com/param7862989-ops/Auto-Bot",
+  "license": "MIT",
+  "keywords": ["macos", "mcp", "automation", "accessibility", "security"],
+  "engines": { "claude-code": ">=2.1.323" }
+}

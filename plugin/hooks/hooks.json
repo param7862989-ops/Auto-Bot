@@ -1,0 +1,41 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.universal-ai-tools/runtime/bin/python\" -I -m universal_ai_tools.guard --config \"$HOME/.universal-ai-tools/config.toml\"",
+            "timeout": 60,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.universal-ai-tools/runtime/bin/python\" -I -m universal_ai_tools.guard --config \"$HOME/.universal-ai-tools/config.toml\"",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.universal-ai-tools/runtime/bin/python\" -I -m universal_ai_tools.guard --config \"$HOME/.universal-ai-tools/config.toml\"",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "universal-ai-tools",
+  "description": "Universal AI Tools for Claude Code, from this repository",
+  "owner": { "name": "paramthakkar24-sudo" },
+  "plugins": [
+    {
+      "name": "universal-ai-tools",
+      "source": "./plugin",
+      "description": "Skills and agents that operate this Mac through the Universal AI Tools MCP server, with its approvals, audit log, and guard"
+    }
+  ]
+}
