@@ -733,7 +733,7 @@ def _permissions(options: argparse.Namespace) -> int:
 
 
 def _input_stop(options: argparse.Namespace) -> int:
-    from universal_ai_tools.audit import AuditLog
+    from universal_ai_tools.audit import AuditError, AuditLog
     from universal_ai_tools.desktop.grants import revoke_all, revoked_file
     from universal_ai_tools.desktop.stop import EmergencyStop, stop_file
 
@@ -762,8 +762,14 @@ def _input_stop(options: argparse.Namespace) -> int:
         return 0
     if stop.path is None:
         return 1
+    # Recorded before input runs again; if the record cannot be written, input stays
+    # stopped (the server could not record what it does next either).
+    try:
+        audit.record("input_resume", {"by": "cli", "was": reason}, durable=True)
+    except AuditError as exc:
+        print(f"input stays stopped: {exc}. Run '{APP_NAME} doctor'.", file=sys.stderr)
+        return 1
     stop.path.unlink(missing_ok=True)
-    audit.try_record("input_resume", {"by": "cli", "was": reason})
     print(f"input resumed (it was stopped: {reason})")
     return 0
 

@@ -26,7 +26,13 @@ Before a tool runs (``PreToolUse``) the guard answers one of three ways:
     Claude Code's Bash tool and Terminal start read them;
   - credential directories (``.ssh``, ``.aws``, ...): ``authorized_keys`` grants a login;
   - an existing file with more than one hard link (it may be a protected file under
-    another name).
+    another name);
+  - a Claude Code plugin's security configuration (``plugin_configuration``): its manifest
+    or a marketplace's (``.claude-plugin/plugin.json``, ``.claude-plugin/marketplace.json``,
+    which can add hooks and MCP servers), and in a plugin's folder its ``hooks/hooks.json``
+    (the Universal AI Tools plugin's holds this guard) and ``.mcp.json`` (programs Claude Code
+    starts). Its skills and agents stay editable. ``hooks/hooks.json`` outside a plugin is
+    asked.
 
   For reads: Claude Code's own login token (``~/.claude/.credentials.json``).
 * **ask**: Claude Code shows its permission prompt with the guard's reason, even if an allow
@@ -169,6 +175,8 @@ COMMAND_MARKERS = (
     "schtasks",
     "register-scheduledtask",
     "input resume",
+    ".claude-plugin",
+    "hooks.json",
     "input-stopped",
     "grants-revoked",
 )
@@ -294,6 +302,12 @@ class Guard:
         entry = self.trusted.protecting(path, normalize(cwd))
         if entry is not None:
             return _deny(f"'{raw}' is protected ({entry.reason}); Claude may not change it.")
+        plugin = plugin_configuration(parts, on_disk)
+        if plugin is not None:
+            decision, why = plugin
+            if decision == "deny":
+                return _deny(f"'{raw}' is {why}. Edit it yourself if you mean to.")
+            return _ask(f"'{raw}' is {why}.")
         for index, part in enumerate(parts):
             if part in METADATA_NAMES:
                 return _deny(
@@ -427,6 +441,46 @@ def _resolve(raw: str, cwd: str, *, reading: bool = False) -> tuple[str, list[st
         return _deny(f"'{raw}' cannot be resolved.")
     parts = list(Path(real).parts[1:])
     return real, parts, on_disk
+
+
+PLUGIN_MANIFEST_FOLDER = ".claude-plugin"
+PLUGIN_MANIFESTS = frozenset({"plugin.json", "marketplace.json"})
+
+
+def plugin_configuration(parts: Sequence[str], on_disk: str) -> tuple[Decision, str] | None:
+    """Whether a path is part of a Claude Code plugin's security configuration.
+
+    ``parts`` are the real path's components, folded (``real_path``); ``on_disk`` is the
+    real path as it is on disk, for looking at the folder around it. A plugin's folder is
+    recognized by its ``.claude-plugin`` folder, or by ``skills``, ``agents``, or
+    ``hooks/hooks.json`` beside the file (a plugin needs no manifest).
+    """
+    if len(parts) < 2:
+        return None
+    name, folder = parts[-1], parts[-2]
+    if folder == PLUGIN_MANIFEST_FOLDER and name in PLUGIN_MANIFESTS:
+        return (
+            "deny",
+            "a plugin or marketplace manifest, which chooses the hooks and MCP servers a "
+            "plugin runs",
+        )
+    if folder == "hooks" and name == "hooks.json":
+        root = os.path.dirname(os.path.dirname(on_disk))
+        if _is_plugin_folder(root):
+            return "deny", "a plugin's hooks (the Universal AI Tools plugin's run this guard)"
+        return "ask", "a hooks file: in a plugin it would run programs on every tool call"
+    if name == ".mcp.json" and _is_plugin_folder(os.path.dirname(on_disk)):
+        return "deny", "a plugin's MCP servers, which are programs Claude Code starts"
+    return None
+
+
+def _is_plugin_folder(root: str) -> bool:
+    return (
+        os.path.isdir(os.path.join(root, PLUGIN_MANIFEST_FOLDER))
+        or os.path.isdir(os.path.join(root, "skills"))
+        or os.path.isdir(os.path.join(root, "agents"))
+        or os.path.isfile(os.path.join(root, "hooks", "hooks.json"))
+    )
 
 
 def _claude_data(path: str, claude: str) -> bool:

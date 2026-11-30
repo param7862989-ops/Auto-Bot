@@ -700,3 +700,117 @@ def test_trusted_exports_used_by_the_guard() -> None:
     assert trusted.is_within(trusted.normalize("/a/b"), trusted.normalize("/a"))
     assert not trusted.is_within(trusted.normalize("/ab"), trusted.normalize("/a"))
     assert callable(trusted.real_path)
+
+
+# A Claude Code plugin's security configuration (Phase 2.1).
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def plugin(project: Path) -> Path:
+    """A plugin folder like this repository's: manifest, hooks, MCP servers, a skill."""
+    root = project / "plugin"
+    (root / ".claude-plugin").mkdir(parents=True)
+    (root / ".claude-plugin" / "plugin.json").write_text('{"name": "p"}\n', encoding="utf-8")
+    (root / "hooks").mkdir()
+    (root / "hooks" / "hooks.json").write_text('{"hooks": {}}\n', encoding="utf-8")
+    (root / ".mcp.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
+    (root / "skills" / "one").mkdir(parents=True)
+    (root / "skills" / "one" / "SKILL.md").write_text("---\nname: one\n---\n", encoding="utf-8")
+    (root / "agents").mkdir()
+    (root / "agents" / "a.md").write_text("---\nname: a\n---\n", encoding="utf-8")
+    (project / ".claude-plugin").mkdir()
+    (project / ".claude-plugin" / "marketplace.json").write_text("{}\n", encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "plugin/hooks/hooks.json",
+        "plugin/.mcp.json",
+        "plugin/.claude-plugin/plugin.json",
+        ".claude-plugin/marketplace.json",
+        "plugin/skills/../hooks/hooks.json",  # traversal
+        "PLUGIN/HOOKS/HOOKS.JSON",  # APFS ignores case
+        "plugin/.CLAUDE-PLUGIN/Plugin.json",
+        "./plugin/./hooks//hooks.json",
+    ],
+)
+@pytest.mark.parametrize("tool", ["Write", "Edit", "MultiEdit", "NotebookEdit"])
+def test_a_plugins_security_configuration_is_refused(
+    g: Guard, plugin: Path, project: Path, relative: str, tool: str
+) -> None:
+    for path in (relative, str(project / relative)):
+        verdict = g.check(tool, {"file_path": path, "notebook_path": path}, str(project))
+        assert verdict.decision == "deny", (tool, path)
+        assert "Edit it yourself" in verdict.reason
+
+
+def test_other_spellings_of_the_plugin_hooks_are_refused(
+    g: Guard, plugin: Path, project: Path, tmp_path: Path
+) -> None:
+    hooks = plugin / "hooks" / "hooks.json"
+    (tmp_path / "link.json").symlink_to(hooks)
+    (tmp_path / "alias").symlink_to(plugin, target_is_directory=True)
+    unicode_root = project / "plügin"  # NFC
+    (unicode_root / ".claude-plugin").mkdir(parents=True)
+    for path in (
+        tmp_path / "link.json",  # a symlink to the file
+        tmp_path / "alias" / "hooks" / "hooks.json",  # through a symlinked folder
+        tmp_path / "alias" / ".mcp.json",
+        project / "plügin" / ".mcp.json",  # NFD spelling of the same folder
+    ):
+        assert change(g, path, project).decision == "deny", path
+    os.link(hooks, tmp_path / "hard.json")
+    assert change(g, tmp_path / "hard.json", project).decision == "deny"
+
+
+def test_skills_agents_and_reading_stay_open(g: Guard, plugin: Path, project: Path) -> None:
+    for path in (
+        plugin / "skills" / "one" / "SKILL.md",
+        plugin / "skills" / "two" / "SKILL.md",  # a new skill
+        plugin / "agents" / "a.md",
+        plugin / "README.md",
+    ):
+        assert change(g, path, project) == Verdict("pass"), path
+    for path in (plugin / "hooks" / "hooks.json", plugin / ".mcp.json"):
+        assert g.check("Read", {"file_path": str(path)}, str(project)) == Verdict("pass")
+
+
+def test_outside_a_plugin_the_old_rules_apply(g: Guard, project: Path) -> None:
+    verdict = change(g, project / ".mcp.json", project)
+    assert verdict.decision == "ask"  # a project's MCP servers: asked, as before
+    (project / "tools" / "hooks").mkdir(parents=True)
+    verdict = change(g, project / "tools" / "hooks" / "hooks.json", project)
+    assert verdict.decision == "ask"
+    assert "hooks file" in verdict.reason
+
+
+def test_a_folder_without_a_manifest_still_counts_as_a_plugin(g: Guard, project: Path) -> None:
+    """A plugin needs no manifest (``claude --plugin-dir`` loads it): skills or agents beside
+    its hooks are enough."""
+    root = project / "bare"
+    (root / "skills").mkdir(parents=True)
+    assert change(g, root / "hooks" / "hooks.json", project).decision == "deny"
+    assert change(g, root / ".mcp.json", project).decision == "deny"
+
+
+def test_this_repositorys_plugin_is_protected(g: Guard, project: Path) -> None:
+    for relative in (
+        "plugin/hooks/hooks.json",
+        "plugin/.mcp.json",
+        "plugin/.claude-plugin/plugin.json",
+        ".claude-plugin/marketplace.json",
+    ):
+        assert change(g, REPOSITORY / relative, project).decision == "deny", relative
+    assert change(g, REPOSITORY / "plugin/skills/mac-operator/SKILL.md", project) == Verdict("pass")
+
+
+def test_a_command_naming_plugin_configuration_is_asked(
+    config: Path, home: Path, project: Path
+) -> None:
+    lenient = make_guard(config, home, commands="claude")
+    for command in ("echo '{}' > plugin/hooks/hooks.json", "rm -r plugin/.claude-plugin"):
+        assert lenient.check("Bash", {"command": command}, str(project)).decision == "ask"

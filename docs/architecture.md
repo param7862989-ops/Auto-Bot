@@ -800,7 +800,7 @@ window's program, refuses protected or disallowed windows, and returns nothing w
 stopped), and `always_ask`. The gate consults `grant` only when approval is needed and never
 for an `always_ask` or code-executing tool; a covered call is recorded as approved through
 channel `grant` with the grant's id, then runs through the same handler checks as any other.
-`request_input_grant` is `always_ask`. Its handler, which runs only after approval, checks
+`request_input_grant` is `always_ask`. Its `describe`, which runs before the user is asked, calls `Desktop.check_grant` (every limit below, and the stop; an exception there refuses), so no approval is asked for a grant that would be refused. Its handler, which runs only after approval, checks again:
 the programs against `allowed_processes` and the protected list, and the minutes against
 `max_grant_minutes`, and against `SENSITIVE_GRANT_MINUTES` (5) when a program is sensitive.
 
@@ -848,6 +848,32 @@ an admin user's programs can write to `/Applications` without a password, so the
 alone proves nothing. The app is opened with no documents and no arguments through
 `NSWorkspace.openApplicationAtURL_configuration_completionHandler_`, as if from the Dock, and
 never waited for. Every launch needs approval (`always_ask`).
+
+### Claude Code plugin (`plugin/`)
+
+The plugin is Markdown and JSON only (a test refuses anything else): five skills
+(`plugin/skills/<name>/SKILL.md`), two agents (`plugin/agents/*.md`), `.mcp.json`, and
+`hooks/hooks.json`. Every skill has the same sections (when to use, scope, tools, steps,
+security, failures, verification, done when, report); none sets `allowed-tools`, so nothing
+is pre-approved, and every tool a skill names must exist in the registry (`test_plugin.py`).
+
+`.mcp.json` registers `universal-ai-tools` with `${HOME}/.universal-ai-tools/runtime/bin/python
+-I -m universal_ai_tools.server` and `UNIVERSAL_AI_TOOLS_CONFIG=${HOME}/.universal-ai-tools/
+config.toml`: the entry `setup` writes, with `${HOME}` for the home directory. Claude Code
+connects once to servers with the same command, preferring the user-scope entry, so with
+`setup` the tools keep their names (`mcp__universal-ai-tools__*`); alone, the plugin's copy
+runs (`mcp__plugin_universal-ai-tools_universal-ai-tools__*`). Verified live: the entry
+starts the server when nothing else does, and is joined with the user-scope one otherwise.
+The desktop-operator agent allows both name forms and nothing else.
+
+The guard refuses changes through Claude Code's file tools to a plugin's manifest or a marketplace's (`.claude-plugin/plugin.json`, `marketplace.json`), and, in a folder that is a plugin (a `.claude-plugin` folder, or `skills`, `agents`, or `hooks/hooks.json` beside the file), to `hooks/hooks.json` and `.mcp.json` (`guard.plugin_configuration`), on the real path, case- and Unicode-folded; a `hooks/hooks.json` elsewhere is asked. The rule is in the guard, which the plugin cannot change, so editing the plugin cannot remove it.
+
+`hooks/hooks.json` holds the guard's three hooks as `setup` writes them (shell form with
+`$HOME`), with `onFailure: "block"` on `PreToolUse`. Claude Code runs a plugin's hooks in
+addition to the user's (it does not merge the copies), so with `setup` the guard runs twice
+per call: verified live, two `guard_finished` records per tool call. A deduplicating switch
+was rejected because it would fail open when user settings are not loaded
+(`--setting-sources`).
 
 ### Client registration (`clients.py`, `cli.py`)
 

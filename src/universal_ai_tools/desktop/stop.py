@@ -15,8 +15,10 @@ the stop holds in memory for the life of the process.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import secrets
 import time
 from pathlib import Path
 
@@ -57,16 +59,41 @@ class EmergencyStop:
         except (ValueError, AttributeError):
             return "stopped"
 
+    def identity(self) -> str | None:
+        """Which stop this is (its file's contents: reason, time, process), or None if input
+        is not stopped. A new stop, even with the same reason, has a new identity."""
+        if self._memory is not None:
+            return f"memory: {self._memory}"
+        if self._path is None:
+            return None
+        try:
+            return self._path.read_text(encoding="utf-8").strip() or "empty"
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return "unreadable"
+
     def trigger(self, reason: str) -> None:
-        """Stop all input until the user resumes it."""
+        """Stop all input until the user resumes it.
+
+        The file is replaced atomically, so a reader never sees half a record, however often
+        and from however many processes the stop is triggered.
+        """
         if self._path is not None:
+            # Unique per call: threads of one process (the hotkey's and a tool's) may stop
+            # input at the same moment.
+            temporary = self._path.with_name(
+                f".{self._path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+            )
             try:
                 self._path.parent.mkdir(parents=True, exist_ok=True)
                 record = {"reason": reason, "time": time.time(), "pid": os.getpid()}
-                self._path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                temporary.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                os.replace(temporary, self._path)
                 return
             except OSError:
-                pass
+                with contextlib.suppress(OSError):
+                    temporary.unlink()
         self._memory = reason
 
     def message(self) -> str:

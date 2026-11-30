@@ -153,6 +153,35 @@ In Claude Desktop or Claude Code, just ask, for example:
 
 Claude decides which tools to call. The server never plans anything itself.
 
+## Claude Code plugin: skills and agents
+
+`plugin/` is a Claude Code plugin (validated with `claude plugin validate --strict`), and the
+repository root is a one-plugin marketplace (`.claude-plugin/marketplace.json`). Claude Code
+stays the planner; the plugin adds instructions, not code:
+
+| Skill (`/universal-ai-tools:<name>`) | For |
+| --- | --- |
+| `mac-operator` | Desktop apps through the screen and input tools, verified step by step |
+| `file-organizer` | Inventory, duplicates, a plan you approve, moves and renames, a report |
+| `browser-operator` | Browser tasks: Claude in Chrome first, the desktop tools otherwise |
+| `autonomous-researcher` | Structured research with sources it actually opened |
+| `document-creator` | Reports, Word, Excel, PowerPoint, PDF (via the document skills), Markdown |
+
+Agents: `desktop-operator` (only this server's tools, no Bash) and `research-analyst`
+(web search and reading only). The plugin also registers the same server and guard hooks as
+`setup`, from the installed runtime (`~/.universal-ai-tools/runtime`), so it works without
+`setup`'s user-level entries; with them, the server starts once (Claude Code joins the two
+entries) and the guard runs twice per tool call (both copies only ask or refuse; each call
+is recorded twice).
+
+```bash
+claude --plugin-dir plugin                                   # try it in one session
+claude plugin marketplace add /path/to/universal-ai-tools    # or install it
+claude plugin install universal-ai-tools@universal-ai-tools
+```
+
+See [plugin/README.md](plugin/README.md).
+
 ## Approval
 
 Any tool that is not read-only runs only after a human approves it. The approval prompt
@@ -229,7 +258,7 @@ so Claude cannot talk it out of a decision. It answers in one of three ways:
 
 | Answer | When |
 | --- | --- |
-| **Refuse** (the call does not run, whatever Claude Code's rules or mode say) | A change (Write, Edit, MultiEdit, NotebookEdit) to: Universal AI Tools' own code, its runtime and the Python running it, its config, state directory, and audit log; Claude's settings (`~/.claude`, `~/.claude.json`, `~/Library/Application Support/Claude`), except Claude Code's memory and plans; a project's `.claude/settings.json`, `.claude/settings.local.json`, or `.claude/hooks` (a project's settings can switch the guard off); `.git`, `.hg`, `.svn` (hooks run programs); `~/.zshrc`, `~/.zprofile`, `~/.bashrc` and the other shell startup files, `~/.gitconfig`; credential folders (`.ssh`, `.aws`, ...); the LaunchAgents and LaunchDaemons folders and the login-items database (they start programs); a file with several hard links. Paths are compared without case and Unicode differences, as APFS does, so `~/.CLAUDE` counts as `~/.claude`. A read of Claude Code's login token (`~/.claude/.credentials.json`). |
+| **Refuse** (the call does not run, whatever Claude Code's rules or mode say) | A change (Write, Edit, MultiEdit, NotebookEdit) to: Universal AI Tools' own code, its runtime and the Python running it, its config, state directory, and audit log; Claude's settings (`~/.claude`, `~/.claude.json`, `~/Library/Application Support/Claude`), except Claude Code's memory and plans; a project's `.claude/settings.json`, `.claude/settings.local.json`, or `.claude/hooks` (a project's settings can switch the guard off); `.git`, `.hg`, `.svn` (hooks run programs); `~/.zshrc`, `~/.zprofile`, `~/.bashrc` and the other shell startup files, `~/.gitconfig`; credential folders (`.ssh`, `.aws`, ...); the LaunchAgents and LaunchDaemons folders and the login-items database (they start programs); a file with several hard links; a Claude Code plugin's security configuration (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, and in a plugin's folder `hooks/hooks.json` and `.mcp.json`; its skills and agents stay editable). Paths are compared without case and Unicode differences, as APFS does, so `~/.CLAUDE` counts as `~/.claude`. A read of Claude Code's login token (`~/.claude/.credentials.json`). |
 | **Ask you** (Claude Code shows its permission prompt with the guard's reason, even in auto mode or when an allow rule matches) | **Every Bash command** (and PowerShell, should Claude Code offer it), by default (`[guard] commands = "ask"`). In either mode, **a command that can drive the screen, keyboard, or mouse directly** (`osascript`, `screencapture`, `cliclick`, `open`, `shortcuts`, code using Quartz, AppKit, or "System Events", also behind `env`, `sudo`, `xargs`, `sh -c`, `eval`, or in a script it runs), and any command the guard cannot analyse (`$(…)`, a pipe into a shell, an unreadable script), is asked and named: Claude Code's Bash has the Screen Recording and Accessibility permissions of the app it runs in, so such a command would bypass Universal AI Tools' approvals, stop hotkey, and audit. A compiled program can do the same unseen; only `"ask"` covers that. A change to anything else in a project's `.claude` folder, to `.mcp.json`, to `.vscode/tasks.json`, or to a credential-looking file (`.env`, `*.pem`, ...). A read of a credential-looking file or folder. |
 | **No answer** (Claude Code's own permissions decide, as without the guard) | Everything else: ordinary files in your projects, other tools. |
 
@@ -519,6 +548,9 @@ log with `"channel": "grant"` and the grant's id.
 
 - Only apps in `[input] allowed_processes` can be granted, never a protected one, and for
   at most `[input] max_grant_minutes` (30 by default, 120 at most).
+  Every limit (apps, minutes, the sensitive-app limit, the stop) is checked before you
+  are asked, so you are never asked to approve a grant that would then be refused; and
+  again when the grant is made.
 - **Sensitive apps** (web browsers, mail, messaging, the App Store and finance apps, and any
   you add to `[input] sensitive_processes`, such as your banking app): a grant lasts at most
   5 minutes and covers only preparing (typing text without a line break, scrolling, moving
@@ -555,6 +587,14 @@ works in the one whose helper holds it. The stop is the file `input-stopped` in
 `~/.universal-ai-tools`, which no Universal AI Tools tool and no Claude Code file tool may
 delete; a command that mentions it is always asked. There is no keyboard hook: nothing
 watches your keys.
+
+Every stop event is in the audit log, never with typed text: `input_stopped` (the hotkey,
+with its reason), `input_stop` (`input stop`), `input_stop_observed` (the first time a
+server process finds input stopped by another), `input_refused` (each action refused
+because input is stopped or the hotkey is not active, with the tool and window), and
+`input_resume`. The stop itself never waits for its record; a resume does: if
+`input_resume` cannot be written, input stays stopped. While input is stopped, input tools
+and grant requests are refused before any approval is asked.
 
 ## File tools reference
 
@@ -898,7 +938,7 @@ docs/              architecture and threat model
 
 ## What is implemented and tested
 
-On macOS 26.6, Apple Silicon, APFS: **1921 tests pass**; lint and strict type checks are
+On macOS 26.6, Apple Silicon, APFS: **2119 tests pass**; lint and strict type checks are
 clean; the mutation check (each safeguard removed in turn) is killed by a test for every
 mutant but one timing-dependent race mutant (see [docs/architecture.md](docs/architecture.md)).
 "Live" below means run on a real Mac, on the real screen.

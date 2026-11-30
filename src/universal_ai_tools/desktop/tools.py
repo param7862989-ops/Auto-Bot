@@ -63,6 +63,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from universal_ai_tools.approval import APPROVAL_DIALOG_TITLE, ExactPath, ExactText, ExactValue
+from universal_ai_tools.audit import AuditLog
 from universal_ai_tools.desktop.backend import (
     DesktopBackend,
     ElementAction,
@@ -657,6 +658,14 @@ class Desktop:
         allowed = service.input.allowed_processes
         self._allowed = frozenset(name.strip().casefold() for name in allowed)
         self._sensitive_extra = tuple(service.input.sensitive_processes)
+        # Stop events are recorded in the server's audit log (file mode only): who stopped
+        # input, which tools found it stopped, and what they refused. Never any text.
+        self._audit = (
+            AuditLog(service.audit_path, max_bytes=service.audit_max_bytes)
+            if service.file_mode and service.audit_path is not None
+            else AuditLog(None)
+        )
+        self._observed_stops: set[str] = set()
         state = service.config_path.parent if service.config_path is not None else None
         self.stop = EmergencyStop(stop_file(state) if state is not None else None)
         self.grants = GrantStore(revoked_file(state) if state is not None else None, clock=clock)
@@ -665,13 +674,40 @@ class Desktop:
 
     # The emergency stop, the stop hotkey, and grants.
 
-    def halt(self, reason: str) -> None:
-        """Stop all input until the user resumes it, and end every grant."""
+    def halt(self, reason: str, *, by: str) -> None:
+        """Stop all input until the user resumes it, and end every grant; then record it.
+
+        The stop comes first and never depends on the record: an audit log that cannot be
+        written must not keep input running.
+        """
         self.stop.trigger(reason)
         self.grants.revoke_all()
+        identity = self.stop.identity()
+        if identity is not None:
+            with self._lock:
+                self._observed_stops.add(identity)
+        self._audit.try_record("input_stopped", {"by": by, "reason": reason})
 
     def hotkey_pressed(self) -> None:
-        self.halt(f"the stop hotkey {STOP_HOTKEY} was pressed")
+        self.halt(f"the stop hotkey {STOP_HOTKEY} was pressed", by="hotkey")
+
+    def refuse_if_stopped(self, window_id: int | None = None, *, tool: str = "") -> None:
+        """Refuse, and record it, if input is stopped. The first time this process sees a
+        given stop (made by the hotkey of another process, or ``input stop``), that is
+        recorded too."""
+        reason = self.stop.reason()
+        if reason is None:
+            return
+        identity = self.stop.identity() or reason
+        with self._lock:
+            first = identity not in self._observed_stops
+            self._observed_stops.add(identity)
+        if first:
+            self._audit.try_record("input_stop_observed", {"reason": reason})
+        self._audit.try_record(
+            "input_refused", {"reason": reason, "tool": tool, "window_id": window_id}
+        )
+        raise InputRefused(self.stop.message())
 
     def banner_text(self) -> str | None:
         """What the on-screen banner says: shown only while a grant is active."""
@@ -718,7 +754,25 @@ class Desktop:
             return None
         return grant.grant_id
 
-    def request_grant(self, arguments: GrantInput) -> GrantResult:
+    def check_grant(self, arguments: GrantInput) -> tuple[list[str], list[str]]:
+        """The programs a grant request names, and those of them that are sensitive, if the
+        request is within every limit; otherwise refuse. Runs before the user is asked
+        (from ``describe``) and again when the grant is made.
+
+        Raises:
+            ToolCallError: If the request is outside a limit, input is stopped, or the policy
+                cannot be evaluated (then nothing is granted, and nothing is asked).
+        """
+        try:
+            return self._check_grant(arguments)
+        except ToolCallError:
+            raise
+        except Exception as exc:
+            raise ToolCallError(
+                f"not granted: the grant policy could not be checked ({type(exc).__name__})"
+            ) from None
+
+    def _check_grant(self, arguments: GrantInput) -> tuple[list[str], list[str]]:
         settings = self._service.input
         allowed = self._allowed
         if not allowed:
@@ -744,8 +798,11 @@ class Desktop:
                 f"{'is a sensitive app' if len(sensitive) == 1 else 'are sensitive apps'}, "
                 f"so a grant for it lasts at most {SENSITIVE_GRANT_MINUTES} minutes"
             )
-        if self.stop.reason() is not None:
-            raise InputRefused(self.stop.message())
+        self.refuse_if_stopped(tool="request_input_grant")
+        return programs, sensitive
+
+    def request_grant(self, arguments: GrantInput) -> GrantResult:
+        programs, sensitive = self.check_grant(arguments)
         grant = self.grants.add(programs, arguments.minutes, arguments.purpose)
         return GrantResult(
             grant_id=grant.grant_id,
@@ -770,11 +827,14 @@ class Desktop:
 
     # Checks
 
-    def check_stop(self) -> None:
+    def check_stop(self, window_id: int | None = None, *, tool: str = "") -> None:
         """Refuse if input is stopped, or if the stop hotkey is not working."""
-        if self.stop.reason() is not None:
-            raise InputRefused(self.stop.message())
+        self.refuse_if_stopped(window_id, tool=tool)
         if not self._backend.stop_hotkey_ready():
+            self._audit.try_record(
+                "input_refused",
+                {"reason": "the stop hotkey is not active", "tool": tool, "window_id": window_id},
+            )
             raise InputRefused(
                 f"the emergency stop hotkey {STOP_HOTKEY} is not active (its helper did not "
                 "start, or another app holds the combination), and it is the only way to stop "
@@ -806,7 +866,7 @@ class Desktop:
 
     def target(self, window_id: int) -> WindowInfo:
         """The window, if input to it is allowed now."""
-        self.check_stop()
+        self.check_stop(window_id)
         if self._backend.approval_dialog_open():
             raise InputRefused("an approval dialog is open; input waits until it is answered")
         window = self._backend.window(window_id)
@@ -1488,6 +1548,8 @@ def specs(
         audit: Callable[[Any], dict[str, object]],
     ) -> ToolSpec[Any, Any]:
         def describe(arguments: Any) -> ActionDescription:
+            # Before the user is asked: nothing to approve while input is stopped.
+            desktop.refuse_if_stopped(arguments.window_id, tool=name)
             target = desktop.describe_window(arguments.window_id)
             details: tuple[tuple[str, Any], ...] = (("Window", target),)
             if name == "type_text":
@@ -1802,8 +1864,9 @@ def _launch_spec(service: ServiceConfig, desktop: Desktop) -> ToolSpec[Any, Any]
 
 def _grant_spec(service: ServiceConfig, desktop: Desktop) -> ToolSpec[Any, Any]:
     def describe(arguments: GrantInput) -> ActionDescription:
-        programs = sorted({p.strip().casefold() for p in arguments.programs})
-        sensitive = [p for p in programs if desktop.is_sensitive(p)]
+        # Every limit is checked before the user is asked, so no approval is ever given for
+        # a grant that would then be refused.
+        programs, sensitive = desktop.check_grant(arguments)
         return ActionDescription(
             operation=(
                 f"Allow input to {', '.join(escape_line(p)[:64] for p in programs)} for "
