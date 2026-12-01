@@ -234,7 +234,7 @@ PROCESS_MODULES_ALLOWED = frozenset(
 # gui_commands.py parses shell syntax with shlex to find commands that drive the screen (for
 # the guard); it never builds or runs one. It may import shlex and nothing else on the list,
 # and calls no process function.
-SHELL_PARSERS = frozenset({"gui_commands.py"})
+SHELL_PARSERS = frozenset({"gui_commands.py", "routine_commands.py"})
 
 
 def _relative(path: Path) -> str:

@@ -224,10 +224,13 @@ class GuardSettings(BaseModel):
 
     model_config = _SECTION
 
-    commands: Literal["ask", "claude"] = "ask"
+    commands: Literal["ask", "routine", "claude"] = "ask"
     """``ask``: Claude Code asks you before every Bash command, whatever its own
-    rules or mode say. ``claude``: Claude Code's own permission rules decide, except that a
-    command naming a protected location is always asked."""
+    rules or mode say. ``routine``: the same, except for routine read-only checks
+    (``routine_commands``), which Claude Code's own rules decide. ``claude``: Claude Code's
+    own permission rules decide, except that a command naming a protected location is
+    always asked. In every mode, a command that can drive the screen, keyboard, or mouse,
+    or that the guard cannot analyse, is asked."""
 
 
 class ConfigFile(BaseModel):
@@ -548,7 +551,9 @@ max_bytes = {au.max_bytes}
 [guard]
 # The Claude Code guard, a hook that checks Claude Code's own tools (Bash, Write, Edit,
 # Read). "ask": Claude Code asks you before every command, whatever its own
-# rules or mode say. "claude": Claude Code's own rules decide, except that a command naming
+# rules or mode say. "routine": the same, except routine read-only checks (listing and
+# reading files, searching, Git inspection, versions, ruff checks), which Claude Code's own
+# rules decide. "claude": Claude Code's own rules decide, except that a command naming
 # a protected location is always asked.
 commands = {text(g.commands)}
 

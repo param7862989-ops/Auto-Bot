@@ -274,6 +274,19 @@ the decision; `guard_finished` after every call, with `succeeded`, `failed`, or
 `interrupted`). Records hold the tool, the paths, the decision, and the command with
 credential-looking values redacted; never file contents or edit text.
 
+`[guard] commands = "routine"` still asks before every command except a routine, read-only
+check, which it leaves to Claude Code's own rules: listing and reading files, `sed -n N,Mp`,
+`grep`, `find` without actions, Git inspection (`status`, `diff`, `log`, `show`, `blame`,
+`ls-files`, `rev-parse`, listing branches), `uv --version`, and `ruff check` or
+`ruff format --check`/`--diff` without `--fix` or output files (`routine_commands.py`). A
+routine check uses only words, quotes, `&&`, `||`, `;`, and `|`; no redirection,
+substitution, globs, or environment assignments; and a system program (root-owned, in
+`/bin` or `/usr/bin`) or a compiled one. Tests (`pytest`), `mypy` (it imports plugins), and
+any other Python are still asked, as are credential-looking paths. GUI commands are asked
+in every mode. In Claude Code's default mode, the project's `.claude/settings.local.json`
+allows the ruff and `uv --version` checks, which Claude Code does not treat as read-only by
+itself.
+
 `[guard] commands = "claude"` leaves commands to Claude Code's own rules, except that a
 command whose text names a protected location (`.claude`, `.gitconfig`, `LaunchAgents`, ...)
 is still asked.
@@ -737,6 +750,7 @@ ignoring trailing dots and spaces.
 | Repository metadata | `.git`, `.hg`, `.svn`, as a directory or a file | Shows the name; refuses to enter | Refused | Skipped | Refused |
 | Sensitive directory | `.ssh`, `.gnupg`, `.aws`, `.docker`, `.kube`, `.azure` | Shows the name; refuses to enter | Refused | Skipped | Refused |
 | Sensitive file      | See below | Shows the name | Refused | Skipped | Refused |
+| Claude Code configuration | `.claude-plugin/` (anything in it), `.mcp.json`, `.lsp.json`, `hooks/hooks.json`, a project's `.claude/` (except `CLAUDE.md`, `skills/`, `agents/`, `commands/`, `rules/`, `output-styles/`) | Shows the name | Allowed | Searched | Refused (also `edit_file`, `create_directory`, and `move_path` in or out) |
 
 `.gitignore`, `.gitattributes`, `.gitmodules`, and `.github/` are ordinary paths.
 

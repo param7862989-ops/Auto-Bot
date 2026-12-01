@@ -19,15 +19,20 @@ from mcp import Client
 
 from service_support import Dialog, dialog_server_kwargs, service
 from test_desktop import FakeBackend, window
+from test_desktop_control import element
 from universal_ai_tools import cli
 from universal_ai_tools.desktop import sensitive
 from universal_ai_tools.desktop import tools as desktop_tools
 from universal_ai_tools.desktop.stop import STOP_FILE_NAME, EmergencyStop
 from universal_ai_tools.desktop.tools import (
+    ClickInput,
     Desktop,
     GrantInput,
     InputRefused,
+    InspectInput,
+    LaunchInput,
     PressKeysInput,
+    ScrollInput,
     TypeTextInput,
 )
 from universal_ai_tools.server import create_server
@@ -356,3 +361,108 @@ def test_the_sensitive_limit_is_the_policys(desktop: Desktop) -> None:
         )
     )
     assert programs == flagged == ["com.google.chrome"]
+
+
+# Phase 2.3: every refusal names its tool; an interrupted typing action is recorded.
+
+
+def _calls(desktop: Desktop, capture_id: str, inspection_id: str) -> dict[str, Any]:
+    return {
+        "focus_window": lambda: desktop.focus(TEXTEDIT),
+        "click": lambda: desktop.click(
+            ClickInput(window_id=TEXTEDIT, capture_id=capture_id, x=5, y=5)
+        ),
+        "scroll": lambda: desktop.scroll(
+            ScrollInput(window_id=TEXTEDIT, capture_id=capture_id, x=5, y=5, direction="down")
+        ),
+        "type_text": lambda: desktop.type_text(TypeTextInput(window_id=TEXTEDIT, text=SECRET)),
+        "press_keys": lambda: desktop.press_keys(PressKeysInput(window_id=TEXTEDIT, keys=["a"])),
+        "invoke_element": lambda: desktop.act_on_element(TEXTEDIT, inspection_id, "e0", "invoke"),
+        "set_element_value": lambda: desktop.act_on_element(
+            TEXTEDIT, inspection_id, "e1", "set_value", SECRET
+        ),
+        "launch_app": lambda: desktop.launch(LaunchInput(program="com.apple.textedit")),
+        "request_input_grant": lambda: desktop.request_grant(
+            GrantInput(programs=["com.apple.textedit"], minutes=5, purpose="x")
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        "focus_window",
+        "click",
+        "scroll",
+        "type_text",
+        "press_keys",
+        "invoke_element",
+        "set_element_value",
+        "launch_app",
+        "request_input_grant",
+    ],
+)
+def test_every_refusal_names_its_tool(
+    backend: FakeBackend, state: Path, workspace: Path, tool: str
+) -> None:
+    backend.elements = {
+        TEXTEDIT: [
+            element(11, "button", "Save", "invoke"),
+            element(12, "edit", "Text", "set_value"),
+        ]
+    }
+    desktop = Desktop(backend, config(state, workspace, launchable=["com.apple.textedit"]))
+    capture_id = desktop.capture(TEXTEDIT).capture_id
+    inspection_id = desktop.inspect(InspectInput(window_id=TEXTEDIT)).inspection_id
+    desktop.stop.trigger("stopped for the test")
+    with pytest.raises(InputRefused):
+        _calls(desktop, capture_id, inspection_id)[tool]()
+    [refused] = records(state, "input_refused")
+    assert refused["tool"] == tool
+    assert backend.sent == []
+    assert SECRET not in (state / "audit.jsonl").read_text(encoding="utf-8")
+
+
+def test_a_stop_during_typing_is_recorded_without_the_text(
+    backend: FakeBackend, desktop: Desktop, state: Path
+) -> None:
+    backend.press_hotkey_after = 5
+    with pytest.raises(InputRefused, match="emergency stop"):
+        desktop.type_text(TypeTextInput(window_id=TEXTEDIT, text=SECRET))
+    [interrupted] = records(state, "input_interrupted")
+    assert interrupted["tool"] == "type_text"
+    assert interrupted["window_id"] == TEXTEDIT
+    assert interrupted["reason"] == "the emergency stop was triggered"
+    assert set(interrupted) == {"ts", "pid", "event", "reason", "tool", "window_id"}
+    assert [r["event"] for r in records(state, "input_stopped", "input_interrupted")] == [
+        "input_stopped",
+        "input_interrupted",
+    ]
+    log = (state / "audit.jsonl").read_text(encoding="utf-8")
+    assert SECRET not in log
+    assert SECRET[:5] not in log  # nor the part that was typed
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("lose_focus_after", "the window lost the focus"),
+        ("open_dialog_after", "an approval dialog opened"),
+    ],
+)
+def test_other_typing_interruptions_are_recorded(
+    backend: FakeBackend, desktop: Desktop, state: Path, change: str, reason: str
+) -> None:
+    setattr(backend, change, 3)
+    with pytest.raises(InputRefused):
+        desktop.type_text(TypeTextInput(window_id=TEXTEDIT, text=SECRET))
+    [interrupted] = records(state, "input_interrupted")
+    assert interrupted["reason"] == reason
+    assert SECRET[:3] not in (state / "audit.jsonl").read_text(encoding="utf-8")
+
+
+def test_finished_typing_records_no_interruption(
+    backend: FakeBackend, desktop: Desktop, state: Path
+) -> None:
+    desktop.type_text(TypeTextInput(window_id=TEXTEDIT, text="abc"))
+    assert records(state, "input_interrupted") == []

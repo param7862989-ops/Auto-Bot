@@ -616,7 +616,11 @@ def _guard_self_test(handler: dict[str, Any], config_path: Path) -> str:
     if run.code != 0 or decision != expected:
         raise RuntimeError(f"a command got '{decision}' (exit {run.code}), expected '{expected}'")
     return "refuses a change to Claude's settings, leaves an ordinary file to Claude Code, and " + (
-        "asks before every command" if commands == "ask" else "leaves commands to Claude Code"
+        "asks before every command"
+        if commands == "ask"
+        else "leaves routine checks to Claude Code"
+        if commands == "routine"
+        else "leaves commands to Claude Code"
     )
 
 

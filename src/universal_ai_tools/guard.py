@@ -38,10 +38,13 @@ Before a tool runs (``PreToolUse``) the guard answers one of three ways:
 * **ask**: Claude Code shows its permission prompt with the guard's reason, even if an allow
   rule matches or auto mode would otherwise decide. Every Bash command (with
   ``[guard] commands = "ask"``, the default: a started program runs with your rights and
-  nothing here can confine it), and a command that names a protected location even with
-  ``commands = "claude"``. Changes to other files in a project's ``.claude`` folder, to
-  ``.mcp.json`` and ``.vscode/tasks.json`` (both can start programs), and to credential-
-  looking files; reads of credential-looking files and directories.
+  nothing here can confine it); with ``commands = "routine"``, every Bash command except a
+  routine read-only check (``routine_commands``: inspecting files, searching, Git
+  inspection, versions, ruff checks), whatever Claude Code's mode; and a command that names
+  a protected location even with ``commands = "claude"``. Changes to other files in a
+  project's ``.claude`` folder, to ``.mcp.json`` and ``.vscode/tasks.json`` (both can start
+  programs), and to credential-looking files; reads of credential-looking files and
+  directories.
   A command that can control the screen, keyboard, or mouse directly (``osascript``,
   ``screencapture``, ``open``, code using Quartz or "System Events", ...;
   ``gui_commands.scan``) is always asked, with that said, in either mode, and so is one the
@@ -88,7 +91,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from universal_ai_tools import __version__, gui_commands
+from universal_ai_tools import __version__, gui_commands, routine_commands
 from universal_ai_tools.audit import AuditError, AuditLog
 from universal_ai_tools.policy import (
     METADATA_NAMES,
@@ -115,7 +118,7 @@ PREFIX = "Universal AI Tools guard: "
 
 Decision = Literal["pass", "ask", "deny"]
 Kind = Literal["change", "read", "command", "other"]
-CommandPolicy = Literal["ask", "claude"]
+CommandPolicy = Literal["ask", "routine", "claude"]
 
 CHANGE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 READ_TOOLS = frozenset({"Read", "Glob", "Grep", "NotebookRead", "LS"})
@@ -243,8 +246,8 @@ def load_settings(config_path: Path) -> GuardSettings:
         raise GuardConfigError("audit.path must be absolute")
     guard = _table(data, "guard", {"commands"})
     commands = guard.get("commands", "ask")
-    if commands not in ("ask", "claude"):
-        raise GuardConfigError('guard.commands must be "ask" or "claude"')
+    if commands not in ("ask", "routine", "claude"):
+        raise GuardConfigError('guard.commands must be "ask", "routine", or "claude"')
     return GuardSettings(resolved, audit_path, max_bytes, commands)
 
 
@@ -379,6 +382,20 @@ class Guard:
             return _ask(
                 "cannot tell whether this command controls your screen, keyboard, mouse, or "
                 "apps directly (" + "; ".join(gui.uncertain[:3]) + "), so it asks." + mention
+            )
+        if self.settings.commands == "routine":
+            try:
+                why_not = routine_commands.why_not_routine(command, cwd)
+            except Exception as exc:  # cannot analyse: ask, never pass
+                why_not = f"analysing it failed ({type(exc).__name__})"
+            if why_not is None:
+                # Read-only by construction, so naming a protected location is harmless.
+                return PASS
+            return _ask(
+                "asks before every command that is not a routine check ("
+                + why_not
+                + "): an approved program runs with your rights and is not confined."
+                + mention
             )
         if named:
             return _ask("this command may touch protected settings or code." + mention)

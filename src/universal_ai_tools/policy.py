@@ -45,6 +45,24 @@ class Operation(Enum):
 SENSITIVE_DIRECTORY_NAMES = frozenset({".ssh", ".gnupg", ".aws", ".docker", ".kube", ".azure"})
 METADATA_NAMES = frozenset({".git", ".hg", ".svn"})
 
+# Claude Code configuration that can start programs or change what Claude Code may do. Never
+# created, changed, or moved (reading stays allowed):
+# - anything in a ``.claude-plugin`` folder (a plugin's or marketplace's manifest, which can
+#   add hooks and servers), and the folder itself;
+# - MCP and LSP server lists (``.mcp.json``, ``.lsp.json``), in a project or a plugin;
+# - a hook list, ``hooks/hooks.json``;
+# - in a project's ``.claude`` folder, everything except instructions: the folder itself,
+#   its ``CLAUDE.md``, and what is in its skills, agents, commands, rules, and output-styles
+#   folders. Settings files hold hooks and permission rules; anything else there may be a
+#   program a hook runs.
+CLAUDE_PLUGIN_DIRECTORY = ".claude-plugin"
+CLAUDE_PROJECT_DIRECTORY = ".claude"
+_CLAUDE_SERVER_FILES = frozenset({".mcp.json", ".lsp.json"})
+_CLAUDE_INSTRUCTION_DIRECTORIES = frozenset(
+    {"skills", "agents", "commands", "rules", "output-styles"}
+)
+_CLAUDE_INSTRUCTION_FILES = frozenset({"claude.md"})
+
 # Generated or vendored directories. A recursive walk stays out of them, and nothing may
 # be created in them, but a caller that names one can still list and read it.
 _GENERATED_DIRECTORY_NAMES = frozenset(
@@ -163,6 +181,28 @@ def is_sensitive_file_name(name: str) -> bool:
     )
 
 
+def is_claude_configuration(parts: Sequence[str]) -> bool:
+    """Return whether the path ``parts`` (relative to the workspace) is Claude Code
+    configuration that the file tools never create, change, or move."""
+    folded = [_fold(part) for part in parts]
+    if not folded:
+        return False
+    if CLAUDE_PLUGIN_DIRECTORY in folded or folded[-1] in _CLAUDE_SERVER_FILES:
+        return True
+    if folded[-1] == "hooks.json" and len(folded) > 1 and folded[-2] == "hooks":
+        return True
+    for index, name in enumerate(folded):
+        if name != CLAUDE_PROJECT_DIRECTORY:
+            continue
+        rest = folded[index + 1 :]
+        if not rest or rest[0] in _CLAUDE_INSTRUCTION_DIRECTORIES:
+            continue
+        if len(rest) == 1 and rest[0] in _CLAUDE_INSTRUCTION_FILES:
+            continue
+        return True
+    return False
+
+
 def is_excluded_directory_name(name: str) -> bool:
     """Return whether a recursive walk must stay out of a directory with this name."""
     folded = _fold(name)
@@ -191,6 +231,11 @@ def refusal(parts: Sequence[str], operation: Operation) -> str | None:
         return None
     if is_sensitive_file_name(parts[-1]):
         return _SENSITIVE_FILE_REFUSALS[operation]
+    if operation in _CHANGING and is_claude_configuration(parts):
+        return (
+            "changing Claude Code configuration (plugin manifests, hooks, MCP or LSP servers, "
+            "project settings) is not allowed"
+        )
     if operation in _CHANGING and any(is_excluded_directory_name(part) for part in parts):
         return "writing to excluded directories is not allowed"
     return None

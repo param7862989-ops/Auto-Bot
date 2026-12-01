@@ -558,7 +558,7 @@ class Workspace:
                 # Moving a directory moves everything in it, protected or not.
                 self._require_unprotected(real_source, source, moving=True)
                 if is_directory:
-                    _refuse_contents(real_source, source_parts, source)
+                    _refuse_contents(real_source, source_parts, source, destination_parts)
             destination_parent_relative = "/".join(destination_parts[:-1]) or "."
             try:
                 with self._pinned(destination_parts[:-1], destination) as destination_parent:
@@ -707,9 +707,17 @@ def _enforce(parts: Sequence[str], operation: Operation, relative: str) -> None:
 MAX_MOVE_CHECKED_ENTRIES = 20_000
 
 
-def _refuse_contents(real_source: str, source_parts: Sequence[str], source: str) -> None:
+def _refuse_contents(
+    real_source: str,
+    source_parts: Sequence[str],
+    source: str,
+    destination_parts: Sequence[str],
+) -> None:
     """Refuse moving a directory that holds anything moving it alone would be refused for:
-    credential files, repository metadata, credential or generated directories.
+    credential files, repository metadata, credential or generated directories, Claude Code
+    configuration. Each entry is checked where it is (``Operation.MODIFY``) and where it
+    would arrive (``Operation.CREATE``): a folder holding a ``settings.json`` may not become
+    a project's ``.claude`` folder.
 
     Links inside are not followed (they move as links). A directory too large to check is
     refused rather than moved unchecked.
@@ -736,9 +744,12 @@ def _refuse_contents(real_source: str, source_parts: Sequence[str], source: str)
                     "check; move smaller parts of it"
                 )
             entry_parts = [*parts, entry.name]
-            reason = refusal(entry_parts, Operation.MODIFY)
+            inner_parts = entry_parts[len(source_parts) :]
+            reason = refusal(entry_parts, Operation.MODIFY) or refusal(
+                [*destination_parts, *inner_parts], Operation.CREATE
+            )
             if reason is not None:
-                inner = "/".join(entry_parts[len(source_parts) :])
+                inner = "/".join(inner_parts)
                 raise PolicyRefusedError(
                     f"cannot move '{source}': it contains '{inner}', and {reason}"
                 )

@@ -864,9 +864,9 @@ class Desktop:
             return f"{process} is not in [input] allowed_processes"
         return None
 
-    def target(self, window_id: int) -> WindowInfo:
+    def target(self, window_id: int, *, tool: str = "") -> WindowInfo:
         """The window, if input to it is allowed now."""
-        self.check_stop(window_id)
+        self.check_stop(window_id, tool=tool)
         if self._backend.approval_dialog_open():
             raise InputRefused("an approval dialog is open; input waits until it is answered")
         window = self._backend.window(window_id)
@@ -991,12 +991,14 @@ class Desktop:
     # Input. Each action takes the machine-wide lock, checks the target again, brings it to
     # the front (approval moved the focus), checks once more, and only then sends input.
 
-    def _act(self, window_id: int, action: Callable[[WindowInfo], str]) -> InputResult:
+    def _act(
+        self, window_id: int, action: Callable[[WindowInfo], str], *, tool: str
+    ) -> InputResult:
         release = self._backend.input_lock()
         if release is None:
             raise InputRefused("another Universal AI Tools process is sending input; try again")
         try:
-            window = self.target(window_id)
+            window = self.target(window_id, tool=tool)
             detail = action(window)
             return InputResult(
                 action="input",
@@ -1022,7 +1024,7 @@ class Desktop:
             self._bring_to_front(window)
             return "the window is in the foreground"
 
-        return self._act(window_id, run)
+        return self._act(window_id, run, tool="focus_window")
 
     def click(self, arguments: ClickInput) -> InputResult:
         capture = self.capture_for(arguments.capture_id)
@@ -1035,7 +1037,7 @@ class Desktop:
             kind = "double-clicked" if arguments.double else "clicked"
             return f"{arguments.button}-{kind} at screen ({x}, {y})"
 
-        return self._act(arguments.window_id, run)
+        return self._act(arguments.window_id, run, tool="click")
 
     def scroll(self, arguments: ScrollInput) -> InputResult:
         capture = self.capture_for(arguments.capture_id)
@@ -1049,7 +1051,7 @@ class Desktop:
             self._backend.scroll(x, y, clicks, horizontal)
             return f"scrolled {arguments.direction} {arguments.amount} at screen ({x}, {y})"
 
-        return self._act(arguments.window_id, run)
+        return self._act(arguments.window_id, run, tool="scroll")
 
     def type_text(self, arguments: TypeTextInput) -> InputResult:
         def run(window: WindowInfo) -> str:
@@ -1068,6 +1070,15 @@ class Desktop:
             before = self._backend.focused_text()
             typed = self._backend.type_text(arguments.text, still_here)
             if typed < len(arguments.text):
+                # Recorded without the text, its length, or how much of it was typed.
+                self._audit.try_record(
+                    "input_interrupted",
+                    {
+                        "reason": why[0] if why else "the window lost the focus",
+                        "tool": "type_text",
+                        "window_id": window.window_id,
+                    },
+                )
                 raise InputRefused(
                     f"typing stopped after {typed} of {len(arguments.text)} characters because "
                     + (why[0] if why else "the window lost the focus")
@@ -1100,7 +1111,7 @@ class Desktop:
                 "before going on; set_element_value is more reliable for this field."
             )
 
-        return self._act(arguments.window_id, run)
+        return self._act(arguments.window_id, run, tool="type_text")
 
     def press_keys(self, arguments: PressKeysInput) -> InputResult:
         codes = key_codes(arguments.keys)
@@ -1112,7 +1123,7 @@ class Desktop:
             self._backend.press_keys(codes)
             return "pressed " + "+".join(arguments.keys)
 
-        return self._act(arguments.window_id, run)
+        return self._act(arguments.window_id, run, tool="press_keys")
 
     # Controls by name (Accessibility).
 
@@ -1262,7 +1273,8 @@ class Desktop:
                 )
             return f"{action} done on {what}"
 
-        return self._act(window_id, run)
+        tool = "set_element_value" if action == "set_value" else "invoke_element"
+        return self._act(window_id, run, tool=tool)
 
     # Reading, waiting, launching.
 
@@ -1364,8 +1376,7 @@ class Desktop:
                 f"'{escape_line(program)[:64]}' is not in [input] launchable "
                 f"({', '.join(sorted(listed)) or 'empty'})"
             )
-        if self.stop.reason() is not None:
-            raise InputRefused(self.stop.message())
+        self.refuse_if_stopped(tool="launch_app")
         try:
             path = launch.resolve(program)
         except launch.LaunchRefused as exc:

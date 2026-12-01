@@ -313,7 +313,16 @@ and a test parses `workspace.py` and `filesystem.py` to keep it that way.
 | Sensitive directory (any component)    | refused  | refused  | refused            |
 | Sensitive file name (final component)  | allowed  | refused  | refused            |
 | Excluded directory (any component)     | allowed  | allowed  | refused            |
+| Claude Code configuration (see below)  | allowed  | allowed  | refused            |
 | Anything else                          | allowed  | allowed  | allowed            |
+
+Claude Code configuration (`is_claude_configuration`) is what can make Claude Code start
+programs or skip its questions: anything in a `.claude-plugin` folder, `.mcp.json` and
+`.lsp.json` anywhere, `hooks/hooks.json`, and everything in a project's `.claude` folder except
+its `CLAUDE.md` and its `skills`, `agents`, `commands`, `rules`, and `output-styles` folders.
+The Claude Code guard does not check this server's own tools, so this rule is the protection.
+A moved directory's entries are checked where they are (`MODIFY`) and where they would arrive
+(`CREATE`), so a folder holding a `settings.json` cannot be renamed to `.claude`.
 
 Names are compared case-folded (APFS is case-insensitive by default), and trailing dots and
 spaces are ignored, a rule kept from Windows that on macOS only refuses more.
@@ -726,7 +735,9 @@ been measured on the Mac), builds the same protected set as the file-mode server
   credential-looking names are asked.
 - **read**: Claude Code's login token is refused; credential-looking files and directories
   are asked.
-- **command**: asked by default; with `commands = "claude"`, asked when its text names a
+- **command**: asked by default; with `commands = "routine"`, asked unless
+  `routine_commands.why_not_routine` accepts it as a read-only check (after the GUI scan
+  below, which still asks); with `commands = "claude"`, asked when its text names a
   protected location or a marker such as `.claude` or `hookspath`, or when
   `gui_commands.scan` finds that it can drive the screen, keyboard, or mouse directly or
   cannot analyse it. The scan parses the command with `shlex` into simple commands, unwraps
