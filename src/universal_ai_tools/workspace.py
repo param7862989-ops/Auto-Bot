@@ -306,14 +306,17 @@ class Workspace:
                     f"the limit is {max_bytes} bytes"
                 )
             data = _read_up_to(fd, max_bytes + 1)
+            if len(data) > max_bytes:
+                raise FileTooLargeError(
+                    f"file is too large: '{relative}' exceeds the limit of {max_bytes} bytes"
+                )
+            # Nothing read is returned unless this passes; a refusal for size above is
+            # reported first only because it says more.
+            _require_sole_name(parent, target.name, fd, opened, relative)
         except OSError as exc:
             raise _os_error(exc, relative) from None
         finally:
             os.close(fd)
-        if len(data) > max_bytes:
-            raise FileTooLargeError(
-                f"file is too large: '{relative}' exceeds the limit of {max_bytes} bytes"
-            )
         return data
 
     def create_file(self, raw: str, data: bytes) -> str:
@@ -814,6 +817,44 @@ def _os_error(exc: OSError, relative: str) -> WorkspaceError:
     if isinstance(exc, PermissionError):
         return WorkspaceError(f"permission denied: '{relative}'")
     return WorkspaceError(f"cannot access '{relative}'")
+
+
+def _require_sole_name(
+    parent: _Directory, name: str, fd: int, opened: os.stat_result, relative: str
+) -> None:
+    """Refuse unless the open file had exactly one name, this entry, from before the read
+    until now.
+
+    A link count is true only at the moment it is read. A file opened while it was a hard
+    link to an outside file shows a count of 1 once the link is removed, and if the link
+    comes back before the real path is checked, macOS reports the inside name for the open
+    file (F_GETPATH). So after the read, the open file and the entry are checked again:
+
+    * Every link and unlink changes a file's change time (``st_ctime``); reading does not.
+      The same change time before the read, after it, and on the entry means the file's
+      names did not change in between.
+    * ``opened`` showed one name; the entry, looked up in the pinned parent, shows that it
+      is this file. With no change in between, that one name is this entry, inside the
+      workspace, for the whole read.
+
+    A write or any other change to the file during the read also changes its change time,
+    and is refused as a change. Fails closed: an entry that is gone or cannot be read
+    refuses the read.
+    """
+    after = os.fstat(fd)
+    try:
+        entry = os.stat(name, dir_fd=parent.fd, follow_symlinks=False)
+    except FileNotFoundError:
+        raise WorkspaceError(f"file changed while being read: '{relative}'") from None
+    for current in (after, entry):
+        if (
+            not stat.S_ISREG(current.st_mode)
+            or not os.path.samestat(opened, current)
+            or current.st_ctime_ns != opened.st_ctime_ns
+        ):
+            raise WorkspaceError(f"file changed while being read: '{relative}'")
+        if current.st_nlink != 1:
+            raise HardLinkError(f"refusing to read hard-linked file: '{relative}'")
 
 
 def _same_file(expected: os.stat_result, opened: os.stat_result) -> bool:

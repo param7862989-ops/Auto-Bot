@@ -83,6 +83,14 @@ def file_hard_link_steps(root: Path, outside: Path, _kind: str) -> list[Callable
     ]
 
 
+def file_lookup_steps(root: Path, _outside: Path, _kind: str) -> list[Callable[[], object]]:
+    """Look up ``sub/a.txt`` by name, over and over. On macOS the name a file was last
+    looked up by is the one reported for it when open (F_GETPATH), so this is what lets a
+    hard-link substitution show an inside path for an outside file."""
+    target = root / "sub" / "a.txt"
+    return [lambda: os.lstat(target)]
+
+
 def file_replace_steps(root: Path, _outside: Path, _kind: str) -> list[Callable[[], object]]:
     """Atomically replace the file ``sub/a.txt`` with a different file, back and forth."""
     target = root / "sub" / "a.txt"
@@ -104,6 +112,7 @@ SCENARIOS = {
     "parent": parent_steps,
     "file-symlink": file_symlink_steps,
     "file-hard-link": file_hard_link_steps,
+    "file-lookup": file_lookup_steps,
     "file-replace": file_replace_steps,
 }
 

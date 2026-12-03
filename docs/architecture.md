@@ -248,9 +248,13 @@ only and raises `ImportError` elsewhere.
      volumes are case-insensitive by default, and the real path reports the name as stored,
      so another spelling of a protected name is caught here as well as lexically.
    - It must have one name. `st_nlink > 1` is refused, because a hard link can be any file on
-     the volume, and only this check can see that. **This is not guaranteed against a
-     concurrent attacker** who creates and removes links at the same moment; see
-     [Known limitations](#known-limitations).
+     the volume, and only this check can see that. A link count is true only when it is read,
+     so the check is repeated **after** the read (`_require_sole_name`): the open file and the
+     entry, looked up again in the pinned parent, must still be this file with one name, and
+     all three `stat`s (before the read, after it, and of the entry) must show the same change
+     time (`st_ctime`). Every link and unlink changes it and reading does not, so the file's
+     only name was this entry for the whole read. A file whose names, content, or metadata
+     change during the read is refused.
    - Files larger than the limit are refused by their `fstat` size, and then at most limit + 1
      bytes are read, in case the file grows during the read.
 
@@ -363,22 +367,25 @@ not occur by accident, and a usable form would have to carry the control charact
 
 #### Known limitations
 
-- **The hard-link check is not guaranteed against a concurrent attacker.** `read_file` and
-  `search_files` refuse a file with more than one name, but the link count is read once,
-  after opening. A second process that can write in the workspace could link an outside file
-  in, let the server open it, and unlink the workspace name before `fstat` runs, so that
-  `st_nlink` reads 1. No MCP tool can do this by itself, because no tool creates links. On
-  Linux this race was reproduced (`test_concurrent_hard_link_substitution_never_escapes` failed
-  in many runs on ext4); on macOS the same test has passed, which is an observation under load
-  and not a proof. Only the containment in
-  [Planned: stronger containment](#planned-stronger-containment) addresses this.
+- **Hard-link substitution relies on the change time.** Until December 2026 the link count was
+  read once, after opening. A second process could link an outside file in, let the server
+  open it, unlink the workspace name before `fstat` (so `st_nlink` read 1), then link it again
+  and look the name up, after which macOS reports the inside name for the open file
+  (`F_GETPATH`). The macOS CI runner returned an outside file's content this way
+  (`test_concurrent_hard_link_substitution_never_escapes`). The check after the read closes
+  this; `test_hard_link_substitution_at_each_moment_of_a_*_never_escapes` force every step of
+  the attack at each point of a read. It depends on the file system updating `st_ctime` on
+  every link and unlink, as APFS and HFS+ do (40,000 of 40,000 link and unlink operations
+  changed it on APFS in testing). A network file system that caches attributes inside the
+  workspace may not, and is not supported for this guarantee.
 - **Mount points.** A mount inside the workspace is not a link and is not detected. Creating
   one needs root, or a disk image the user mounts.
 - **The root's own ancestors are not pinned.** The walk starts at the root path. If a directory
   above the root is swapped, the real-path checks refuse what is then opened.
-- **Hard links created after the check.** A hard link made to a file while it is being read does
-  not matter, because the content already belongs to the name that was checked. A file whose
-  other names are all deleted becomes readable again.
+- **Hard links created after the check.** A hard link made to a file while it is being read
+  changes its change time, so the read is refused. A link made after the read does not matter:
+  the content was read while the file had one name. A file whose other names are all deleted
+  becomes readable again.
 - **Renaming an existing sensitive file.** Rules apply to names. If something else renames `.env`
   to `notes.txt`, `notes.txt` is an ordinary file.
 - **Real paths are required.** If `F_GETPATH` fails, every filesystem tool refuses rather than
@@ -937,7 +944,8 @@ See [The correction in Milestone 6](#the-correction-in-milestone-6) and
 
 The checks in `workspace.py` run inside the server process, with the rights of the user who
 started it. They cannot stop a concurrent process from presenting a file the server's user
-can read under a name inside the workspace (see the hard-link defect above). Stronger
+can read under a name inside the workspace, if the file system's change times cannot be
+trusted (see the hard-link limitation above). Stronger
 protection has to come from outside the process. These are **future requirements**, and
 neither is implemented or enforced today:
 

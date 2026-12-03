@@ -391,6 +391,15 @@ MUTANTS: list[Mutant] = [
         "'{prefix}'\")\n",
         "        st = self.lstat(name)\n",
     ),
+    # Probabilistic: it removes four directory protections at once (O_NOFOLLOW on directories,
+    # the directory identity check, and the real-path checks for reads and listings) and is
+    # killed only if a concurrent race test happens to land a directory swap in the window.
+    # Each of those protections also has its own deterministic mutant above. Since the
+    # post-read check (_require_sole_name) added two system calls per read, it is killed
+    # when run alone (4 of 4; 5 of 6 under full CPU load) but seldom in a parallel run
+    # (0 of 10, against 3 of 10 without that check): reads land in the swap window less
+    # often. Instrumented, the post-read check refused none of 10,068 reads under this
+    # mutant, so it does not hide the leak; the mutant just goes undetected more often.
     Mutant(
         "concurrent attacker reaches a walk that follows links",
         WORKSPACE,
@@ -2639,6 +2648,28 @@ MUTANTS: list[Mutant] = [
         '                        "tool": "type_text",\n',
         '                        "tool": "type_text",\n                        "typed": arguments.text[:typed],\n',
         ("tests/test_stop_audit.py",),
+    ),
+    # A link count is true only when read (macOS CI, concurrent hard-link substitution).
+    Mutant(
+        "workspace: a read is not verified after reading",
+        WORKSPACE,
+        "            _require_sole_name(parent, target.name, fd, opened, relative)\n",
+        "",
+        (
+            "tests/test_races.py::test_hard_link_substitution_at_each_moment_of_a_read_never_escapes",
+            "tests/test_races.py::test_hard_link_substitution_at_each_moment_of_a_search_never_escapes",
+        ),
+    ),
+    Mutant(
+        "workspace: names changing during a read go unnoticed",
+        WORKSPACE,
+        "            or current.st_ctime_ns != opened.st_ctime_ns\n",
+        "",
+        (
+            "tests/test_races.py::test_hard_link_substitution_at_each_moment_of_a_read_never_escapes",
+            "tests/test_races.py::test_hard_link_substitution_at_each_moment_of_a_search_never_escapes",
+            "tests/test_races.py::test_a_file_that_disappears_while_being_read_is_refused",
+        ),
     ),
     # Fewer prompts: the guard's commands = "routine" (routine_commands.py).
     *[

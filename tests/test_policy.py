@@ -504,6 +504,23 @@ def test_read_refuses_hard_link_to_a_file_outside(
         read_file(workspace, "notes.txt")
 
 
+def test_a_hard_linked_file_is_refused_before_anything_is_read(
+    workspace: Workspace, root: Path, outside: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check after the read would refuse it too, but an outside file's content is never
+    read into this process at all."""
+    os.link(outside / "secret.txt", root / "notes.txt")
+
+    def must_not_read(_fd: int, _limit: int) -> bytes:
+        raise AssertionError("a hard-linked file was read")
+
+    monkeypatch.setattr(workspace_module, "_read_up_to", must_not_read)
+    with pytest.raises(HardLinkError):
+        read_file(workspace, "notes.txt")
+    found = search_files(workspace, "x", ".")
+    assert found.skipped.hard_links == 1
+
+
 def test_read_refuses_hard_link_to_a_sensitive_file(workspace: Workspace, root: Path) -> None:
     write(root / ".env", MARKER)
     os.link(root / ".env", root / "notes.txt")
