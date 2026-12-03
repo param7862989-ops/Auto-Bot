@@ -38,6 +38,8 @@ secrets.*
 # Local MCP / editor state
 .mcp.json
 .mcp.*.json
+# The plugin's MCP server list is part of the plugin, not a local configuration.
+!plugin/.mcp.json
 .codex/
 .claude/
 .claude/settings.local.json

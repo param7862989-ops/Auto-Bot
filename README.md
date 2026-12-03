@@ -277,15 +277,21 @@ credential-looking values redacted; never file contents or edit text.
 `[guard] commands = "routine"` still asks before every command except a routine, read-only
 check, which it leaves to Claude Code's own rules: listing and reading files, `sed -n N,Mp`,
 `grep`, `find` without actions, Git inspection (`status`, `diff`, `log`, `show`, `blame`,
-`ls-files`, `rev-parse`, listing branches), `uv --version`, and `ruff check` or
-`ruff format --check`/`--diff` without `--fix` or output files (`routine_commands.py`). A
-routine check uses only words, quotes, `&&`, `||`, `;`, and `|`; no redirection,
-substitution, globs, or environment assignments; and a system program (root-owned, in
-`/bin` or `/usr/bin`) or a compiled one. Tests (`pytest`), `mypy` (it imports plugins), and
-any other Python are still asked, as are credential-looking paths. GUI commands are asked
-in every mode. In Claude Code's default mode, the project's `.claude/settings.local.json`
-allows the ruff and `uv --version` checks, which Claude Code does not treat as read-only by
-itself.
+`ls-files`, `rev-parse`, listing branches), `uv --version`, `ruff check --no-fix` (or
+`--diff`), and `ruff format --check`/`--diff` (`routine_commands.py`). A routine check uses
+only words, quotes, `&&`, `||`, `;`, and `|`; no redirection, substitution, globs, or
+environment assignments. The guard checks the programs Claude Code's shell will actually
+run: it reads Claude Code's shell snapshots (`~/.claude/shell-snapshots`), where Claude Code
+defines `grep` as ugrep and `find` as bfs, and every file reachable on every `PATH` there
+must be a root-owned system program or a compiled one. A name the snapshot aliases or
+defines as another function is asked; without a snapshot, every bare program name is asked.
+Git is routine only in a repository whose configuration holds nothing that runs programs.
+Tests (`pytest`), `mypy` (it imports plugins), and any other Python are still asked, as are
+credential-looking paths, and in every mode the guard asks before a change to an existing
+executable file. GUI commands are asked in every mode. In Claude Code's default mode, the
+project's `.claude/settings.local.json` allows exactly `.venv/bin/ruff check --no-fix .`,
+`.venv/bin/ruff format --check .` and `--diff .`, `.venv/bin/ruff --version`, and
+`uv --version` (exact commands, not prefixes).
 
 `[guard] commands = "claude"` leaves commands to Claude Code's own rules, except that a
 command whose text names a protected location (`.claude`, `.gitconfig`, `LaunchAgents`, ...)

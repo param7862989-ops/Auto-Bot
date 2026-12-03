@@ -13,6 +13,10 @@ not be tested. A test that needs to detect a hang must end by itself and fail.
 
 A mutant whose ``old`` text no longer matches is an error, so the list cannot go stale.
 Each mutant names the platforms where its safeguard is reachable.
+
+Before any mutant, the test files of the selected mutants are run on an unmutated scratch
+copy. If any test fails there, the run stops with exit code 2 and reports no mutant result:
+a test that fails anyway would make every mutant look killed.
 """
 
 from __future__ import annotations
@@ -2665,6 +2669,24 @@ MUTANTS: list[Mutant] = [
                 '        if gui.gui and self.settings.commands != "routine":\n            return _ask(',
             ),
             (
+                "the guard ignores the shell snapshot",
+                "guard.py",
+                "                why_not = routine_commands.why_not_routine(command, cwd, shell)\n",
+                "                why_not = routine_commands.why_not_routine(\n                    command, cwd, routine_commands.Shell(paths=(os.environ.get('PATH', ''),))\n                )\n",
+            ),
+            (
+                "a change to an executable file passes",
+                "guard.py",
+                "        if _is_executable(on_disk):\n",
+                "        if False:\n",
+            ),
+            (
+                "executable files are not recognized",
+                "guard.py",
+                "    return stat.S_ISREG(st.st_mode) and bool(st.st_mode & 0o111)\n",
+                "    return False\n",
+            ),
+            (
                 "unquoted shell syntax is accepted",
                 None,
                 "        elif char in _UNQUOTED_FORBIDDEN:\n",
@@ -2725,9 +2747,195 @@ MUTANTS: list[Mutant] = [
                 "    if rule is None:\n        return None, directory\n",
             ),
             (
+                "an unknown shell is trusted",
+                None,
+                "    if shell.problem:\n        # A function or alias the guard cannot see",
+                "    if False:\n        # A function or alias the guard cannot see",
+            ),
+            (
+                "a missing snapshot folder is not a problem",
+                None,
+                '        files = [entry for entry in snapshots.iterdir() if entry.suffix == ".sh"]\n    except OSError:\n        return unknown(',
+                '        files = [entry for entry in snapshots.iterdir() if entry.suffix == ".sh"]\n    except OSError:\n        return Shell(paths=tuple(paths))\n        return unknown(',
+            ),
+            (
+                "too many snapshots are not a problem",
+                None,
+                "    if len(files) > MAX_SNAPSHOTS:\n        return unknown(",
+                "    if False:\n        return unknown(",
+            ),
+            (
+                "the snapshots' PATH is ignored",
+                None,
+                "            paths.append(value[0])\n",
+                "            pass\n",
+            ),
+            (
+                "other PATH settings are ignored",
+                None,
+                "        if _OTHER_PATH.search(text) or",
+                "        if False and",
+            ),
+            (
+                "aliases are ignored",
+                None,
+                "    if first in shell.aliases or any(",
+                "    if False and any(",
+            ),
+            (
+                "hash entries are ignored",
+                None,
+                "        aliases.update(match.group(1) for match in _HASHED.finditer(text))\n",
+                "        pass\n",
+            ),
+            (
+                "global aliases are ignored",
+                None,
+                "        if word in shell.global_aliases:\n",
+                "        if False:\n",
+            ),
+            (
+                "functions are ignored",
+                None,
+                "    if first in shell.functions and first not in CLAUDE_WRAPPERS:\n",
+                "    if False:\n",
+            ),
+            (
+                "indented functions are missed",
+                None,
+                '    re.compile(r"^[ \\t]*function[ \\t]+([^\\s(){};]+)", re.MULTILINE),\n',
+                '    re.compile(r"^function[ \\t]+([^\\s(){};]+)", re.MULTILINE),\n',
+            ),
+            (
+                "any function is taken for Claude Code's wrapper",
+                None,
+                "            return f\"the shell's {word!r} function is not Claude Code's own\"\n",
+                "            wrapped = []\n",
+            ),
+            (
+                "the wrapper's programs are not checked",
+                None,
+                "        candidates += wrapped\n",
+                "        pass\n",
+            ),
+            (
+                "only the first PATH is checked",
+                None,
+                "    for search in shell.paths:\n",
+                "    for search in shell.paths[:1]:\n",
+            ),
+            (
+                "relative PATH folders are accepted",
+                None,
+                "        if not all(os.path.isabs(entry) for entry in search.split(os.pathsep) if entry):\n",
+                "        if False:\n",
+            ),
+            (
+                "an empty PATH entry is accepted",
+                None,
+                '        if "" in search.split(os.pathsep):\n',
+                "        if False:\n",
+            ),
+            (
+                "only the first program found is checked",
+                None,
+                "    for candidate in dict.fromkeys(candidates):\n",
+                "    for candidate in list(dict.fromkeys(candidates))[:1]:\n",
+            ),
+            (
+                "the session environment is not read",
+                None,
+                "    return _session_environment(shell, snapshots.parent, environ, session)\n",
+                "    return shell\n",
+            ),
+            (
+                "CLAUDE_ENV_FILE is ignored",
+                None,
+                "    if configured:\n        files.append(Path(configured))\n",
+                "    if False:\n        files.append(Path(configured))\n",
+            ),
+            (
+                "any session id names a folder",
+                None,
+                "    if session is not None and _SESSION_ID.fullmatch(session):\n",
+                "    if session is not None:\n",
+            ),
+            (
+                "an unknown session reads no files",
+                None,
+                "            folders = [entry for entry in folder.iterdir() if entry.is_dir()]\n",
+                "            folders = []\n",
+            ),
+            (
+                "lines other than exports are skipped",
+                None,
+                "            if not match or match.group(1) in SHELL_CONTROL_VARIABLES:\n                return Shell(",
+                "            if not match or match.group(1) in SHELL_CONTROL_VARIABLES:\n                continue\n                return Shell(",
+            ),
+            (
+                "shell control variables are accepted",
+                None,
+                "            if not match or match.group(1) in SHELL_CONTROL_VARIABLES:\n",
+                "            if not match:\n",
+            ),
+            (
+                "unclear exported values are skipped",
+                None,
+                "            if values is None:\n",
+                "            if values is None:\n                continue\n",
+            ),
+            (
+                "a session PATH is not checked",
+                None,
+                "                paths += values  #",
+                "                pass  #",
+            ),
+            (
+                "command substitution in an export is accepted",
+                None,
+                '    if "`" in value or "$(" in value:\n        return None\n',
+                "    if False:\n        return None\n",
+            ),
+            (
+                "single-quoted expansions are accepted",
+                None,
+                '    if "$" in value and "\'" in value:\n',
+                "    if False:\n",
+            ),
+            (
+                "other expansions are accepted",
+                None,
+                '        if "$" in text or "\\\\" in text:\n',
+                "        if False:\n",
+            ),
+            (
+                "an unreadable environment file is skipped",
+                None,
+                '        except (OSError, UnicodeDecodeError):\n            return Shell(\n                paths=shell.paths, problem=f"the environment file {file.name} cannot be read"',
+                '        except (OSError, UnicodeDecodeError):\n            continue\n            return Shell(\n                paths=shell.paths, problem=f"the environment file {file.name} cannot be read"',
+            ),
+            (
+                "bash exported functions are ignored",
+                None,
+                '        if name.startswith("BASH_FUNC_")\n',
+                "        if False\n",
+            ),
+            (
+                "the guard ignores the event's session",
+                "guard.py",
+                "                shell = routine_commands.load_shell(self._snapshots, session=session)\n",
+                "                shell = routine_commands.load_shell(self._snapshots)\n",
+            ),
+            (
+                "the hook entry point drops the session",
+                "guard.py",
+                "        tool, tool_input, cwd, session=session if isinstance(session, str) else None\n",
+                "        tool, tool_input, cwd, session=None\n",
+            ),
+            (
                 "the program file is not checked",
                 None,
-                "    problem = _check_program_file(first, directory)\n",
+                "    problem = _check_program(first, directory, shell)\n",
                 "    problem = None\n",
             ),
             (
@@ -2737,15 +2945,87 @@ MUTANTS: list[Mutant] = [
                 "    return None\n",
             ),
             (
-                "relative PATH folders are accepted",
+                "program configuration is not checked",
                 None,
-                "        if not all(os.path.isabs(entry) for entry in search.split(os.pathsep)):\n",
+                "    problem = rule(words[1:]) or _check_configuration(name, directory, shell)\n",
+                "    problem = rule(words[1:])\n",
+            ),
+            (
+                "rg's configuration file is ignored",
+                None,
+                '    if name == "rg" and (',
+                "    if False and (",
+            ),
+            (
+                "git's environment is ignored",
+                None,
+                "        if variable in os.environ or variable in shell.exported:\n",
+                "        if False:\n",
+            ),
+            (
+                "an include in your Git configuration is ignored",
+                None,
+                '        if section and section.group(1).casefold() in ("include", "includeif"):\n',
+                "        if False:\n",
+            ),
+            (
+                "git in an unknown folder is accepted",
+                None,
+                '    if directory is None:\n        return "git runs in a folder cd may have changed"\n',
+                "    if directory is None:\n        return None\n",
+            ),
+            (
+                "per-worktree configuration is accepted",
+                None,
+                '            if (marker / "config.worktree").exists():\n',
+                "            if False:\n",
+            ),
+            (
+                "a .git file is accepted",
+                None,
+                "        if marker.exists():\n            return \"the repository's .git is not a folder",
+                "        if False:\n            return \"the repository's .git is not a folder",
+            ),
+            (
+                "any git section is accepted",
+                None,
+                "            if section not in GIT_CONFIG_KEYS:\n",
+                "            if False:\n",
+            ),
+            (
+                "any git key is accepted",
+                None,
+                "        if name not in GIT_CONFIG_KEYS[section] and not _GIT_EDITOR_KEYS.fullmatch(name):\n",
+                "        if False:\n",
+            ),
+            (
+                "unclear git lines are accepted",
+                None,
+                '        if section is None or not key or line.endswith("\\\\"):\n',
                 "        if False:\n",
             ),
             (
                 "find actions are accepted",
                 None,
-                "        if arg in actions:\n",
+                '        if arg in ("-delete", "-rm", "-fls") or arg.startswith(("-exec", "-ok", "-fprint")):\n',
+                "        if False:\n",
+            ),
+            (
+                "bfs -rm is accepted",
+                None,
+                '        if arg in ("-delete", "-rm", "-fls")',
+                '        if arg in ("-delete", "-fls")',
+            ),
+            (
+                "risky grep options are accepted",
+                None,
+                '        if arg.startswith("--") and any(word in arg for word in _GREP_RISKY):\n',
+                "        if False:\n",
+            ),
+            (
+                "ugrep's query interface is accepted",
+                None,
+                '        if arg.startswith("-") and not arg.startswith("--") and "Q" in arg[1:]:\n',
                 "        if False:\n",
             ),
             (
@@ -2771,6 +3051,12 @@ MUTANTS: list[Mutant] = [
                 None,
                 "            if short and cluster and any(",
                 "            if False and cluster and any(",
+            ),
+            (
+                "tree -R is accepted",
+                None,
+                '    "tree": _forbid("-o", "--output", "-R", short="oR"),\n',
+                '    "tree": _forbid("-o", "--output", short="o"),\n',
             ),
             (
                 "uniq's output operand is accepted",
@@ -2803,6 +3089,12 @@ MUTANTS: list[Mutant] = [
                 "    return None\n",
             ),
             (
+                "ruff check without --no-fix is accepted",
+                None,
+                '        if "--no-fix" not in rest and "--diff" not in rest:\n',
+                "        if False:\n",
+            ),
+            (
                 "ruff format without --check is accepted",
                 None,
                 '        if "--check" not in rest and "--diff" not in rest:\n',
@@ -2833,17 +3125,76 @@ def classify_failure(report: Path) -> tuple[str, str]:
     return COULD_NOT_TEST, "pytest failed without a failing test"
 
 
+# What the tests read from the repository: the code, the tests, and the plugin they check.
+COPIED_FOLDERS = ("src", "tests", "plugin", ".claude-plugin")
+COPIED_FILES = ("pyproject.toml", ".env.example", ".gitignore")
+
+
+def make_copy(scratch: Path, prefix: str) -> Path:
+    """A scratch copy of the repository with what the tests need, and nothing generated."""
+    copy = Path(tempfile.mkdtemp(prefix=prefix, dir=scratch))
+    for name in COPIED_FOLDERS:
+        shutil.copytree(
+            REPOSITORY / name, copy / name, ignore=shutil.ignore_patterns("__pycache__")
+        )
+    for name in COPIED_FILES:
+        shutil.copy(REPOSITORY / name, copy)
+    return copy
+
+
+def copy_environment(copy: Path) -> dict[str, str]:
+    return os.environ | {"PYTHONPATH": str(copy / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
+
+
+def run_baseline(selected: list[Mutant], scratch: Path) -> list[str]:
+    """Run every test file the selected mutants use on an unmutated copy; return the tests
+    that fail there. A mutant counts as killed only if its tests pass without it, so a
+    failing baseline makes every result meaningless and the run stops."""
+    tests = sorted({test for mutant in selected for test in mutant.tests})
+    copy = make_copy(scratch, "baseline")
+    report = copy / "report.xml"
+    try:
+        done = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "--no-header",
+                "--tb=no",
+                "-p",
+                "no:cacheprovider",
+                f"--junit-xml={report}",
+                *tests,
+            ],
+            cwd=copy,
+            env=copy_environment(copy),
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT_SECONDS * 5,
+            check=False,
+        )
+        if done.returncode == 0:
+            return []
+        if not report.exists():
+            return [f"pytest exit {done.returncode}: {done.stdout[-500:]}{done.stderr[-500:]}"]
+        failing = [
+            f"{case.get('classname')}::{case.get('name')}"
+            for case in ElementTree.parse(report).getroot().iter("testcase")  # noqa: S314
+            if case.findall("failure") or case.findall("error")
+        ]
+        return failing or [f"pytest exit {done.returncode} without a failing test"]
+    except subprocess.TimeoutExpired:
+        return [f"the baseline gave no result in {TIMEOUT_SECONDS * 5} s"]
+    finally:
+        shutil.rmtree(copy, ignore_errors=True)
+
+
 def run_mutant(mutant: Mutant, scratch: Path, can_symlink: bool) -> tuple[Mutant, str, str]:
     """Apply one mutant to its own copy and return its outcome and the evidence for it."""
     if mutant.needs_symlinks and not can_symlink:
         return mutant, COULD_NOT_TEST, "needs symlink privilege"
-    copy = Path(tempfile.mkdtemp(prefix="mutant", dir=scratch))
-    shutil.copytree(REPOSITORY / "src", copy / "src", ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copytree(
-        REPOSITORY / "tests", copy / "tests", ignore=shutil.ignore_patterns("__pycache__")
-    )
-    for name in ("pyproject.toml", ".env.example"):
-        shutil.copy(REPOSITORY / name, copy)
+    copy = make_copy(scratch, "mutant")
     target = copy / "src" / "universal_ai_tools" / mutant.file
     source = target.read_text(encoding="utf-8")
     for old, new in ((mutant.old, mutant.new), *mutant.also):
@@ -2851,7 +3202,7 @@ def run_mutant(mutant: Mutant, scratch: Path, can_symlink: bool) -> tuple[Mutant
             return mutant, COULD_NOT_TEST, f"stale: {source.count(old)} matches"
         source = source.replace(old, new)
     target.write_text(source, encoding="utf-8", newline="\n")
-    env = os.environ | {"PYTHONPATH": str(copy / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
+    env = copy_environment(copy)
     report = copy / "report.xml"
     try:
         done = run_tests(mutant, copy, env, report)
@@ -2919,6 +3270,13 @@ def main() -> int:
         ThreadPoolExecutor(max_workers=workers) as pool,
     ):
         can_symlink = can_create_symlinks(Path(scratch))
+        failing = run_baseline(selected, Path(scratch))
+        if failing:
+            print("The unmutated baseline fails, so no mutant can be judged:", file=sys.stderr)
+            for name in failing:
+                print(f"  {name}", file=sys.stderr)
+            return 2
+        print(f"baseline: the tests of {len(selected)} mutants pass without any mutant")
         outcomes = list(
             pool.map(lambda mutant: run_mutant(mutant, Path(scratch), can_symlink), selected)
         )

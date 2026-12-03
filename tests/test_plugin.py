@@ -289,3 +289,15 @@ def test_claude_code_validates_the_plugin_and_marketplace(target: Path) -> None:
     )
     assert run.returncode == 0, run.stdout + run.stderr
     assert "Validation passed" in run.stdout
+
+
+def test_the_plugins_server_list_is_not_ignored_by_git() -> None:
+    """.gitignore ignores .mcp.json everywhere (a project's own servers are local), which
+    once kept plugin/.mcp.json out of the repository: the plugin then shipped without its
+    server, and this repository's CI could not find the file. A later "!" line re-includes it.
+    """
+    lines = [line.strip() for line in (REPOSITORY / ".gitignore").read_text().splitlines()]
+    assert "!plugin/.mcp.json" in lines
+    assert lines.index("!plugin/.mcp.json") > max(
+        index for index, line in enumerate(lines) if line in (".mcp.json", ".mcp.*.json")
+    )

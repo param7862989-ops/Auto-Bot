@@ -178,3 +178,17 @@ def test_powershell_is_never_reported_clean() -> None:
 
 def test_an_overlong_command_is_uncertain() -> None:
     assert scan("echo " + "a" * 100_001).uncertain
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Only the text scan, with quotes and backslashes removed, sees these: the name is
+        # split inside inline code, which the shell does not parse.
+        "python3 -c \"import importlib; importlib.import_module('Qu''artz')\"",
+        "python3 -c \"__import__('App''Kit')\"",
+        "python3 -c \"__import__('pyauto\\\\gui')\"",
+    ],
+)
+def test_names_split_by_quotes_or_backslashes_inside_code_are_found(command: str) -> None:
+    assert outcome(scan(command, CWD)) == "gui", command

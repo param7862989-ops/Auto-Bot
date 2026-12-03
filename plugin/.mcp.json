@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "universal-ai-tools": {
+      "command": "${HOME}/.universal-ai-tools/runtime/bin/python",
+      "args": ["-I", "-m", "universal_ai_tools.server"],
+      "env": { "UNIVERSAL_AI_TOOLS_CONFIG": "${HOME}/.universal-ai-tools/config.toml" }
+    }
+  }
+}

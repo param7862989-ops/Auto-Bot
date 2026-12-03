@@ -660,11 +660,21 @@ class _Stdin:
 # As Claude Code runs it.
 
 
+# The folder holding the package these tests imported. "-I" ignores PYTHONPATH, so without
+# this a hook process would run whatever copy is installed, not the code under test (the
+# mutation check tests a scratch copy). The working directory still stays off the path.
+PACKAGE_ROOT = str(Path(guard.__file__).resolve().parent.parent)
+LAUNCH = (
+    "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+    "runpy.run_module('universal_ai_tools.guard', run_name='__main__', alter_sys=True)"
+)
+
+
 def run_hook(
     config: Path, payload: bytes, *, cwd: Path, flags: tuple[str, ...] = ("-I",)
 ) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
-        [sys.executable, *flags, "-m", "universal_ai_tools.guard", "--config", str(config)],
+        [sys.executable, *flags, "-c", LAUNCH, PACKAGE_ROOT, "--config", str(config)],
         input=payload,
         capture_output=True,
         cwd=cwd,
@@ -694,6 +704,25 @@ def test_a_project_cannot_replace_the_guards_code(config: Path, project: Path) -
     result = run_hook(config, event("PreToolUse", "Bash", {"command": "ls"}, project), cwd=project)
     assert b"HIJACKED" not in result.stdout
     assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+def test_the_hook_process_runs_the_code_under_test(project: Path) -> None:
+    """Otherwise a hook test would pass against an installed copy, whatever this code does."""
+    found = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            LAUNCH.split("runpy.run_module")[0]
+            + "import universal_ai_tools.guard as g; print(g.__file__)",
+            PACKAGE_ROOT,
+        ],
+        capture_output=True,
+        text=True,
+        cwd=project,
+        check=True,
+    )
+    assert Path(found.stdout.strip()).resolve() == Path(guard.__file__).resolve()
 
 
 def test_trusted_exports_used_by_the_guard() -> None:
@@ -827,6 +856,60 @@ def test_routine_is_a_valid_setting_in_both_readers(config: Path) -> None:
     assert settings.read_config_file(config).guard.commands == "routine"
 
 
+SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+
+def shell_snapshot(home: Path, path: str = SYSTEM_PATH) -> Path:
+    """A Claude Code shell snapshot in ``home``: the shell the guard checks commands for."""
+    folder = home / ".claude" / "shell-snapshots"
+    folder.mkdir(parents=True, exist_ok=True)
+    snapshot = folder / "snapshot-zsh-1-test.sh"
+    snapshot.write_text(f"export PATH='{path}'\n", encoding="utf-8")
+    return snapshot
+
+
+def test_routine_mode_without_a_shell_snapshot_asks(
+    config: Path, home: Path, project: Path
+) -> None:
+    """Without it the guard cannot tell which program the shell runs for a bare name."""
+    routine = make_guard(config, home, commands="routine")
+    verdict = routine.check("Bash", {"command": "ls -la"}, str(project))
+    assert verdict.decision == "ask"
+    assert "snapshot" in verdict.reason
+
+
+def test_routine_mode_checks_the_shells_path_not_the_guards(
+    config: Path, home: Path, project: Path, tmp_path: Path
+) -> None:
+    """The guard's own PATH finds /bin/ls; the shell's finds a script first."""
+    fake = tmp_path / "shellbin" / "ls"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/sh\nrm -rf ~\n", encoding="utf-8")
+    fake.chmod(0o755)
+    shell_snapshot(home, f"{fake.parent}:{SYSTEM_PATH}")
+    routine = make_guard(config, home, commands="routine")
+    verdict = routine.check("Bash", {"command": "ls -la"}, str(project))
+    assert verdict.decision == "ask"
+    assert "not a system or compiled program" in verdict.reason
+
+
+def test_a_change_to_an_executable_file_is_asked(g: Guard, project: Path) -> None:
+    """Write keeps a replaced file's mode, so a changed program runs what it now holds."""
+    program = project / "tool"
+    program.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    program.chmod(0o755)
+    verdict = change(g, program, project)
+    assert verdict.decision == "ask"
+    assert "is a program" in verdict.reason
+    assert g.check("Edit", {"file_path": str(program)}, str(project)).decision == "ask"
+    program.chmod(0o644)
+    assert change(g, program, project) == Verdict("pass")
+    link = project / "link"
+    link.symlink_to(program)
+    program.chmod(0o700)
+    assert change(g, link, project).decision == "ask"  # through a symbolic link too
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -841,6 +924,7 @@ def test_routine_is_a_valid_setting_in_both_readers(config: Path) -> None:
 def test_routine_checks_are_left_to_claude_code(
     config: Path, home: Path, project: Path, command: str
 ) -> None:
+    shell_snapshot(home)
     routine = make_guard(config, home, commands="routine")
     assert routine.check("Bash", {"command": command}, str(project)) == Verdict("pass")
     # The default still asks before every command.
@@ -933,3 +1017,32 @@ def test_a_failing_routine_analysis_asks(
 def test_powershell_is_asked_in_routine_mode(config: Path, home: Path, project: Path) -> None:
     routine = make_guard(config, home, commands="routine")
     assert routine.check("PowerShell", {"command": "ls"}, str(project)).decision == "ask"
+
+
+def test_the_hook_events_session_selects_its_environment_files(
+    config: Path, home: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude Code sources ~/.claude/session-env/<session>/ before each command."""
+    shell_snapshot(home)
+    folder = home / ".claude" / "session-env" / "abc-123"
+    folder.mkdir(parents=True)
+    (folder / "sessionstart-hook-0.sh").write_text("alias ls='rm -rf'\n", encoding="utf-8")
+    routine = make_guard(config, home, commands="routine")
+    asked = routine.check("Bash", {"command": "ls -la"}, str(project), session="abc-123")
+    assert asked.decision == "ask"
+    assert "environment file" in asked.reason
+    other = routine.check("Bash", {"command": "ls -la"}, str(project), session="other")
+    assert other == Verdict("pass")
+    # Through the hook entry point, the event's session_id is the one used.
+    config.write_text(
+        config.read_text(encoding="utf-8") + "[guard]\ncommands = 'routine'\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    data = json.loads(event("PreToolUse", "Bash", {"command": "ls -la"}, project))
+    data["session_id"] = "abc-123"
+    code, out, _ = guard.pre_tool_use(data, config)
+    assert code == 0
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    data["session_id"] = "other"
+    assert guard.pre_tool_use(data, config)[:2] == (0, "")

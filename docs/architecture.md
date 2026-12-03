@@ -731,13 +731,16 @@ been measured on the Mac), builds the same protected set as the file-mode server
   (`~/.claude/plans`); if any component is repository metadata or a credential directory; if
   it is a project's `.claude/settings.json`, `.claude/settings.local.json`, or
   `.claude/hooks`; or if the file has more than one hard link (checked with `stat` on the real
-  path as it is on disk). Other `.claude` contents, `.mcp.json`, `.vscode/tasks.json`, and
-  credential-looking names are asked.
+  path as it is on disk). Other `.claude` contents, `.mcp.json`, `.vscode/tasks.json`,
+  credential-looking names, and existing executable files (Write keeps a replaced file's
+  mode, so a changed program would run the next time a command starts it) are asked.
 - **read**: Claude Code's login token is refused; credential-looking files and directories
   are asked.
 - **command**: asked by default; with `commands = "routine"`, asked unless
   `routine_commands.why_not_routine` accepts it as a read-only check (after the GUI scan
-  below, which still asks); with `commands = "claude"`, asked when its text names a
+  below, which still asks), checking every program Claude Code's shell may run for it as
+  read from Claude Code's shell snapshots (its PATHs, aliases, and functions; `grep` and
+  `find` there run ugrep and bfs); with `commands = "claude"`, asked when its text names a
   protected location or a marker such as `.claude` or `hookspath`, or when
   `gui_commands.scan` finds that it can drive the screen, keyboard, or mouse directly or
   cannot analyse it. The scan parses the command with `shlex` into simple commands, unwraps
@@ -775,6 +778,32 @@ Claude Code session on the Mac. MultiEdit's and
 NotebookEdit's input fields are not in Claude Code's hook documentation; the guard checks
 `file_path`, `notebook_path`, and `path` for every change tool, and treats an unknown
 built-in tool whose name contains `Edit` or `Write` as a change.
+
+#### The routine check's race
+
+`commands = "routine"` decides by looking at program files, then Claude Code's shell runs the
+command by path after the hook returns. Nothing ties the file the guard checked to the file
+the shell starts, so a program replaced in between runs unchecked. Checking twice, or
+comparing hashes, only moves the window: the hook cannot hand the shell an open file.
+
+Where it matters. `/bin` and `/usr/bin` are root-owned and protected by System Integrity
+Protection, so their programs cannot be swapped. Every other routine program is in a folder
+you can write: the Claude Code program behind `grep`, `find`, and `rg`
+(`~/.local/share/claude/versions`), `.venv/bin/ruff`, `~/.local/bin/uv`, and Homebrew.
+
+What Claude itself can do. Write, Edit, and NotebookEdit are asked before they change an
+existing executable file (they keep its mode); a file they create is not executable; a Bash
+command that creates, copies, links, or renames a program is not routine, so it is asked;
+and the MCP server's file tools work only in the workspace, with approval. So within this
+design Claude cannot swap a program without a question you see.
+
+What is left. A process the guard does not mediate, running at the same moment: a command
+you approved earlier that is still running in the background, another app, or an updater.
+Such a process already has your rights and can do whatever the swapped program would do
+directly; the race gives it nothing it does not have. Closing the window would need a
+different execution design (the shell starting a pinned, read-only copy, which needs an
+administrator to create, or executing an open file, which macOS has no call for), so it is
+documented rather than mitigated.
 
 ### Controls by name and the emergency stop (`desktop/ax.py`, `desktop/stop.py`)
 

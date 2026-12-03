@@ -43,8 +43,9 @@ Before a tool runs (``PreToolUse``) the guard answers one of three ways:
   inspection, versions, ruff checks), whatever Claude Code's mode; and a command that names
   a protected location even with ``commands = "claude"``. Changes to other files in a
   project's ``.claude`` folder, to ``.mcp.json`` and ``.vscode/tasks.json`` (both can start
-  programs), and to credential-looking files; reads of credential-looking files and
-  directories.
+  programs), to credential-looking files, and to existing executable files (a changed program
+  runs the next time a command starts it, unseen by the routine check); reads of
+  credential-looking files and directories.
   A command that can control the screen, keyboard, or mouse directly (``osascript``,
   ``screencapture``, ``open``, code using Quartz or "System Events", ...;
   ``gui_commands.scan``) is always asked, with that said, in either mode, and so is one the
@@ -272,6 +273,8 @@ class Guard:
         runtime: TrustedPaths | None = None,
     ) -> None:
         self.settings = settings
+        # Claude Code's shell snapshots: what its Bash tool's shell runs (routine_commands).
+        self._snapshots = routine_commands.default_snapshots(home)
         home = home or Path.home()
         self._home = real_path(home)
         self._claude = real_path(home / ".claude")
@@ -283,14 +286,21 @@ class Guard:
 
     # PreToolUse
 
-    def check(self, tool: str, tool_input: Mapping[str, object], cwd: str) -> Verdict:
+    def check(
+        self,
+        tool: str,
+        tool_input: Mapping[str, object],
+        cwd: str,
+        *,
+        session: str | None = None,
+    ) -> Verdict:
         kind = classify(tool)
         if kind == "change":
             return strictest(self.check_change(p, cwd) for p in targets(tool_input))
         if kind == "read":
             return strictest(check_read(p, cwd, self._credentials) for p in targets(tool_input))
         if kind == "command":
-            return self.check_command(tool_input.get("command"), cwd, tool=tool)
+            return self.check_command(tool_input.get("command"), cwd, tool=tool, session=session)
         return PASS
 
     def check_change(self, raw: str, cwd: str) -> Verdict:
@@ -332,6 +342,11 @@ class Guard:
             return _deny(
                 f"'{raw}' has more than one hard link, so changing it changes another file too."
             )
+        if _is_executable(on_disk):
+            return _ask(
+                f"'{raw}' is a program (it can be run); a changed program runs whatever it now "
+                "holds the next time a command starts it."
+            )
         if ".claude" in parts[:-1]:
             return _ask(f"'{raw}' is in a project's .claude folder, which configures Claude Code.")
         name = parts[-1] if parts else ""
@@ -344,7 +359,9 @@ class Guard:
             return _ask(f"'{raw}' looks like a credential or secrets file.")
         return PASS
 
-    def check_command(self, command: object, cwd: str = "", *, tool: str = "Bash") -> Verdict:
+    def check_command(
+        self, command: object, cwd: str = "", *, tool: str = "Bash", session: str | None = None
+    ) -> Verdict:
         if not isinstance(command, str):
             return _deny("the command is missing or not text.")
         try:
@@ -385,7 +402,8 @@ class Guard:
             )
         if self.settings.commands == "routine":
             try:
-                why_not = routine_commands.why_not_routine(command, cwd)
+                shell = routine_commands.load_shell(self._snapshots, session=session)
+                why_not = routine_commands.why_not_routine(command, cwd, shell)
             except Exception as exc:  # cannot analyse: ask, never pass
                 why_not = f"analysing it failed ({type(exc).__name__})"
             if why_not is None:
@@ -517,6 +535,15 @@ def _is_hard_linked(path: str) -> bool:
     return stat.S_ISREG(st.st_mode) and st.st_nlink > 1
 
 
+def _is_executable(path: str) -> bool:
+    """An existing regular file anyone may run. Write keeps the mode of a file it replaces."""
+    try:
+        st = os.stat(path, follow_symlinks=True)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and bool(st.st_mode & 0o111)
+
+
 def _deny(reason: str) -> Verdict:
     return Verdict("deny", PREFIX + reason)
 
@@ -608,7 +635,10 @@ def pre_tool_use(event: Mapping[str, object], config_path: Path) -> tuple[int, s
                 "Run 'universal-ai-tools doctor' in your own terminal."
             ),
         )
-    verdict = guard.check(tool, tool_input, cwd)
+    session = event.get("session_id")
+    verdict = guard.check(
+        tool, tool_input, cwd, session=session if isinstance(session, str) else None
+    )
     if kind in ("change", "command") or verdict.decision != "pass":
         fields = {**_fields(event, kind), "decision": verdict.decision}
         if verdict.reason:
