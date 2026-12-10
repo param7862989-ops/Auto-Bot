@@ -320,10 +320,12 @@ MUTANTS: list[Mutant] = [
         "write skips the lexical check",
         WORKSPACE,
         "        _enforce(parts, Operation.CREATE, relative)\n"
-        "        self._require_unprotected(self._lexical(parts), relative)\n\n"
-        "        name = parts[-1]\n",
-        "        self._require_unprotected(self._lexical(parts), relative)\n\n"
-        "        name = parts[-1]\n",
+        "        self._require_unprotected(self._lexical(parts), relative)\n"
+        "        self._require_runs_nothing(parts, relative)\n"
+        "        _require_definition_allowed(",
+        "        self._require_unprotected(self._lexical(parts), relative)\n"
+        "        self._require_runs_nothing(parts, relative)\n"
+        "        _require_definition_allowed(",
     ),
     # Links and identity.
     Mutant(
@@ -1099,8 +1101,10 @@ MUTANTS: list[Mutant] = [
     Mutant(
         "a new file in protected code is checked by neither layer",
         WORKSPACE,
-        "        self._require_unprotected(self._lexical(parts), relative)\n\n        name = parts[-1]\n",
-        "\n        name = parts[-1]\n",
+        "        self._require_unprotected(self._lexical(parts), relative)\n"
+        "        self._require_runs_nothing(parts, relative)\n"
+        "        _require_definition_allowed(",
+        "        self._require_runs_nothing(parts, relative)\n        _require_definition_allowed(",
         SELF_MODIFICATION_TESTS,
         also=(
             (
@@ -1503,8 +1507,8 @@ MUTANTS: list[Mutant] = [
     Mutant(
         "review: a directory's contents are not checked before a move",
         WORKSPACE,
-        "                if is_directory:\n                    _refuse_contents(real_source, source_parts, source, destination_parts)\n",
-        "",
+        "                if is_directory:\n                    _refuse_contents(\n",
+        "                if False:\n                    _refuse_contents(\n",
         REVIEW_TESTS,
     ),
     Mutant(
@@ -2596,15 +2600,15 @@ MUTANTS: list[Mutant] = [
     Mutant(
         "claude config: a moved folder's contents are not checked where they arrive",
         "workspace.py",
-        "            reason = refusal(entry_parts, Operation.MODIFY) or refusal(\n                [*destination_parts, *inner_parts], Operation.CREATE\n            )\n",
-        "            reason = refusal(entry_parts, Operation.MODIFY)\n",
+        "                or refusal(arriving, Operation.CREATE)\n",
+        "",
         ("tests/test_claude_configuration.py",),
     ),
     Mutant(
         "claude config: arrival is checked under the source name",
         "workspace.py",
-        "[*destination_parts, *inner_parts], Operation.CREATE",
-        "[*source_parts, *inner_parts], Operation.CREATE",
+        "            arriving = [*destination_parts, *inner_parts]\n",
+        "            arriving = [*source_parts, *inner_parts]\n",
         ("tests/test_claude_configuration.py",),
     ),
     Mutant(
@@ -2649,6 +2653,144 @@ MUTANTS: list[Mutant] = [
         '                        "tool": "type_text",\n                        "typed": arguments.text[:typed],\n',
         ("tests/test_stop_audit.py",),
     ),
+    # Phase 2.4: what Claude Code runs or permits because of workspace files.
+    *[
+        Mutant(f"claude execution: {name}", file, old, new, ("tests/test_claude_execution.py",))
+        for name, file, old, new in (
+            (
+                "a new definition may grant tools",
+                "claude_execution.py",
+                "        if after.blocks:\n",
+                "        if False:\n",
+            ),
+            (
+                "a new skill may run commands when loaded",
+                "claude_execution.py",
+                '        if kind != "agent" and _commands_run_when_loaded(new):\n',
+                "        if False:\n",
+            ),
+            (
+                "unclear frontmatter may change",
+                "claude_execution.py",
+                "        if before.text != after.text:\n",
+                "        if False:\n",
+            ),
+            (
+                "sensitive frontmatter may change",
+                "claude_execution.py",
+                "    elif before.blocks != after.blocks:\n",
+                "    elif False:\n",
+            ),
+            (
+                "commands run when loaded may change",
+                "claude_execution.py",
+                '    if kind != "agent" and _commands_run_when_loaded(old) != _commands_run_when_loaded(new):\n',
+                "    if False:\n",
+            ),
+            (
+                "flow mappings and merge keys count as clear",
+                "claude_execution.py",
+                "        clear = False  # a flow mapping, a merge key, or anything else\n",
+                "        pass\n",
+            ),
+            (
+                "aliases count as clear",
+                "claude_execution.py",
+                "        clear = False  # its value is defined elsewhere in the frontmatter\n",
+                "        pass\n",
+            ),
+            (
+                "an indented first line hides keys",
+                "claude_execution.py",
+                '        if (line[0] in " \\t" or line.startswith("- ")) and current_key:\n',
+                '        if line[0] in " \\t" or line.startswith("- "):\n',
+            ),
+            (
+                "only the target's own folder is scanned",
+                "claude_execution.py",
+                "        for depth in range(len(parts) - 1, -1, -1):\n",
+                "        for depth in range(len(parts) - 1, len(parts) - 2, -1):\n",
+            ),
+            (
+                "files a manifest names are not read",
+                "claude_execution.py",
+                "            for path in self._manifest_paths(parsed):\n",
+                "            for path in []:\n",
+            ),
+            (
+                "a plugin's bin and monitors are not protected",
+                "claude_execution.py",
+                "        if is_plugin:\n",
+                "        if False:\n",
+            ),
+            (
+                "commands are not read",
+                "claude_execution.py",
+                "            for text in _strings(document):\n",
+                "            for text in []:\n",
+            ),
+            (
+                "files beside a script are not protected",
+                "claude_execution.py",
+                "            self._protect(protected, directory, f\"a program in this folder is run by '{where}'\")\n",
+                "            pass\n",
+            ),
+            (
+                "creating a file runs no check",
+                "workspace.py",
+                "        self._require_runs_nothing(parts, relative)\n        _require_definition_allowed(parts, None, data, relative)\n",
+                "        _require_definition_allowed(parts, None, data, relative)\n",
+            ),
+            (
+                "a new definition is not checked",
+                "workspace.py",
+                "        _require_definition_allowed(parts, None, data, relative)\n",
+                "",
+            ),
+            (
+                "editing a file runs no check",
+                "workspace.py",
+                "            self._require_runs_nothing(parts, relative)\n            new = transform(old)\n",
+                "            new = transform(old)\n",
+            ),
+            (
+                "an edited definition is not checked",
+                "workspace.py",
+                "            _require_definition_allowed(parts, old, new, relative)\n",
+                "",
+            ),
+            (
+                "a move's source is not checked",
+                "workspace.py",
+                "        self._require_runs_nothing(source_parts, source, execution)\n",
+                "",
+            ),
+            (
+                "a move's destination is not checked",
+                "workspace.py",
+                "        self._require_runs_nothing(destination_parts, destination, execution)\n",
+                "",
+            ),
+            (
+                "a file moved into place is not checked",
+                "workspace.py",
+                "                _require_definition_allowed(destination_parts, None, moved, destination)\n",
+                "",
+            ),
+            (
+                "a moved folder's entries are not checked",
+                "workspace.py",
+                "    reason = execution.refusal(here) or execution.refusal(there)\n",
+                "    reason = None\n",
+            ),
+            (
+                "a moved folder's definitions are not checked",
+                "workspace.py",
+                "    return definition_refusal(kind, None, data)\n",
+                "    return None\n",
+            ),
+        )
+    ],
     # A link count is true only when read (macOS CI, concurrent hard-link substitution).
     Mutant(
         "workspace: a read is not verified after reading",

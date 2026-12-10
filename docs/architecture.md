@@ -328,6 +328,43 @@ The Claude Code guard does not check this server's own tools, so this rule is th
 A moved directory's entries are checked where they are (`MODIFY`) and where they would arrive
 (`CREATE`), so a folder holding a `settings.json` cannot be renamed to `.claude`.
 
+That configuration also points at other files, and some files say what Claude Code may do.
+`claude_execution.py` covers both for every changing operation (create, edit, move source and
+destination, each entry of a moved folder, create a folder):
+
+- **Files configured commands run.** For the target and every folder above it, the
+  configuration Claude Code reads there is parsed: a plugin manifest and the files its `hooks`,
+  `mcpServers`, `lspServers`, and `experimental.monitors` fields name; `hooks/hooks.json`
+  (with JavaScript hook `modules`), `.mcp.json`, `.lsp.json`, `monitors/monitors.json`; and a
+  project's `.claude/settings.json` and `settings.local.json`. Every path named under a
+  `command`, `args`, `env`, `cwd`, or `modules` key (with `${CLAUDE_PLUGIN_ROOT}` and
+  `${CLAUDE_PROJECT_DIR}` filled in, relative paths against the folder and each folder above
+  it) is protected with everything under it, and so is the rest of a named script's folder
+  (scripts import and source their neighbours) unless that folder is the configuration's own.
+  A plugin's `bin/` (on the Bash shell's PATH) and its `monitors/monitors.json` are protected
+  even before they exist. Configuration that cannot be read, is reached through a link, or is
+  not valid JSON refuses every change under its folder.
+- **Skill, agent, and command permissions.** In `skills/*/SKILL.md`, `agents/*.md`, and
+  `commands/*.md` (plugin or `.claude`), a change to the frontmatter keys that set permissions
+  or execution is refused, and so is a new file that sets one: for agents `tools`,
+  `disallowedTools`, `permissionMode`, `mcpServers`, `hooks` (protected for plugin agents too,
+  though Claude Code ignores the last three there); for skills and commands `allowed-tools`,
+  `disallowed-tools`, `hooks`, `context`, `agent`, `shell`, `disable-model-invocation`. The shell
+  commands a skill or command runs when it loads (`` !`command` `` and ` ```! ` blocks) may not
+  be added or changed either. Instructions, descriptions, and `model` stay editable.
+  Frontmatter that cannot be read with certainty (an alias used by a sensitive key, a merge
+  key, a flow mapping, an indented mapping, no closing `---`) may not change at all. A file or
+  folder moved into a definition's place is checked as new; a link or hard link may not arrive
+  there.
+
+Not modelled, and why: programs found on PATH or through an interpreter's own search path
+(`python -c` imports from the working folder, `node .` runs a package's `main`), a command that
+names a whole folder (`.` or the project), and plugin `workflows` or a plugin-root
+`settings.json`, whose effect is not documented. Telling these apart would need executing or
+emulating the configured programs. A hook that must stay unchangeable from inside the
+workspace should run a program installed outside it, as this project's own guard does
+(`~/.universal-ai-tools/runtime`, started with `-I`).
+
 Names are compared case-folded (APFS is case-insensitive by default), and trailing dots and
 spaces are ignored, a rule kept from Windows that on macOS only refuses more.
 

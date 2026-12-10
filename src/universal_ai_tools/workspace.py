@@ -57,6 +57,13 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from universal_ai_tools.claude_execution import (
+    MAX_CONFIGURATION_BYTES,
+    ExecutionFiles,
+    UnclearConfiguration,
+    definition_kind,
+    definition_refusal,
+)
 from universal_ai_tools.policy import Operation, refusal
 from universal_ai_tools.trusted import TrustedPaths
 
@@ -342,6 +349,8 @@ class Workspace:
         relative = "/".join(parts)
         _enforce(parts, Operation.CREATE, relative)
         self._require_unprotected(self._lexical(parts), relative)
+        self._require_runs_nothing(parts, relative)
+        _require_definition_allowed(parts, None, data, relative)
 
         name = parts[-1]
         parent_relative = "/".join(parts[:-1]) or "."
@@ -460,7 +469,9 @@ class Workspace:
                 raise _os_error(exc, relative) from None
             target = ResolvedPath(tuple(parts), self._root.joinpath(*parts), st)
             old = self._read_in(parent, target, max_read_bytes, Operation.MODIFY)
+            self._require_runs_nothing(parts, relative)
             new = transform(old)
+            _require_definition_allowed(parts, old, new, relative)
             # Not derived from the file's name: ".env.py.uat-....tmp" (for env.py) would be
             # a sensitive name, and the policy would refuse to create it.
             temporary = f".uat-edit-{secrets.token_hex(8)}.tmp"
@@ -498,6 +509,7 @@ class Workspace:
             raise WorkspaceError("path must name a new directory, not the workspace root")
         relative = "/".join(parts)
         _enforce(parts, Operation.CREATE, relative)
+        self._require_runs_nothing(parts, relative)
         self._require_unprotected(self._lexical(parts), relative)
         parent_relative = "/".join(parts[:-1]) or "."
         name = parts[-1]
@@ -544,6 +556,9 @@ class Workspace:
         self._require_unprotected(self._lexical(destination_parts), destination)
         if _inside(destination_parts, source_parts):
             raise WorkspaceError(f"cannot move '{source}' into itself")
+        execution = self._execution_files()
+        self._require_runs_nothing(source_parts, source, execution)
+        self._require_runs_nothing(destination_parts, destination, execution)
         with self._pinned(source_parts[:-1], source) as source_parent:
             try:
                 st = source_parent.lstat(source_parts[-1])
@@ -561,7 +576,24 @@ class Workspace:
                 # Moving a directory moves everything in it, protected or not.
                 self._require_unprotected(real_source, source, moving=True)
                 if is_directory:
-                    _refuse_contents(real_source, source_parts, source, destination_parts)
+                    _refuse_contents(
+                        real_source,
+                        source_parts,
+                        source,
+                        destination_parts,
+                        extra=lambda here, there, entry: _moved_entry_refusal(
+                            execution, here, there, entry
+                        ),
+                    )
+            if not is_directory and definition_kind(destination_parts) is not None:
+                # It becomes a skill, agent, or command: checked as a new one.
+                moved = self._read_in(
+                    source_parent,
+                    ResolvedPath(tuple(source_parts), self._root.joinpath(*source_parts), st),
+                    MAX_CONFIGURATION_BYTES,
+                    Operation.MODIFY,
+                )
+                _require_definition_allowed(destination_parts, None, moved, destination)
             destination_parent_relative = "/".join(destination_parts[:-1]) or "."
             try:
                 with self._pinned(destination_parts[:-1], destination) as destination_parent:
@@ -652,6 +684,68 @@ class Workspace:
             raise
         return directory
 
+    def _execution_files(self) -> ExecutionFiles:
+        """What Claude Code runs because of configuration in the workspace, as it is now."""
+        return ExecutionFiles(str(self._root), self._configuration, self._configuration_exists)
+
+    def _require_runs_nothing(
+        self, parts: Sequence[str], relative: str, execution: ExecutionFiles | None = None
+    ) -> None:
+        """Refuse a change to a file that Claude Code runs because configuration names it
+        (``claude_execution``)."""
+        reason = (execution or self._execution_files()).refusal(parts)
+        if reason is not None:
+            raise PolicyRefusedError(f"{reason}: '{relative}'")
+
+    def _configuration(self, folder: tuple[str, ...], relative: tuple[str, ...]) -> bytes | None:
+        """The configuration file ``relative`` in ``folder``; None if it does not exist.
+
+        A link in ``folder`` itself returns None: every change through it is refused
+        anyway. A link inside the folder, on the way to the file, is unclear: Claude Code
+        would follow it to read configuration elsewhere.
+        """
+        shown = "/".join((*folder, *relative))
+        try:
+            for depth in range(1, len(folder) + len(relative)):
+                step = self.resolve("/".join((*folder, *relative)[:depth]))
+                if not step.is_dir:
+                    return None
+            target = self.resolve(shown)
+        except PathNotFoundError:
+            return None
+        except LinkRefusedError:
+            if self._link_within(folder):
+                return None
+            raise UnclearConfiguration(f"'{shown}' is reached through a link") from None
+        except WorkspaceError as exc:
+            raise UnclearConfiguration(f"'{shown}': {exc}") from None
+        if not target.is_file:
+            raise UnclearConfiguration(f"'{shown}' is not a regular file")
+        try:
+            return self.read_bytes(target, MAX_CONFIGURATION_BYTES)
+        except WorkspaceError as exc:
+            raise UnclearConfiguration(f"'{shown}': {exc}") from None
+
+    def _link_within(self, folder: tuple[str, ...]) -> bool:
+        """Whether a component of ``folder`` itself is a link."""
+        for depth in range(1, len(folder) + 1):
+            try:
+                self.resolve("/".join(folder[:depth]))
+            except LinkRefusedError:
+                return True
+            except WorkspaceError:
+                return False
+        return False
+
+    def _configuration_exists(self, parts: tuple[str, ...]) -> bool:
+        try:
+            self.resolve("/".join(parts))
+        except PathNotFoundError:
+            return False
+        except WorkspaceError:
+            return True  # a link or something odd: counted, so more is protected
+        return True
+
     def _require_allowed(self, real: str, relative: str, operation: Operation) -> None:
         """Refuse a real (fully resolved) path outside the root or refused by the policy.
 
@@ -710,11 +804,66 @@ def _enforce(parts: Sequence[str], operation: Operation, relative: str) -> None:
 MAX_MOVE_CHECKED_ENTRIES = 20_000
 
 
+def _require_definition_allowed(
+    parts: Sequence[str], old: bytes | None, new: bytes, relative: str
+) -> None:
+    """Refuse a skill, agent, or command whose security-relevant frontmatter, or the shell
+    commands it runs when loaded, would change (``claude_execution.definition_refusal``)."""
+    kind = definition_kind(parts)
+    if kind is None:
+        return
+    reason = definition_refusal(kind, old, new)
+    if reason is not None:
+        raise PolicyRefusedError(f"{reason}: '{relative}'")
+
+
+def _moved_entry_refusal(
+    execution: ExecutionFiles, here: Sequence[str], there: Sequence[str], entry: os.DirEntry[str]
+) -> str | None:
+    """For an entry of a moved folder: refused if Claude Code runs it where it is or would
+    run it where it arrives, or if it arrives as a skill, agent, or command that a new one
+    could not be (``claude_execution.definition_refusal``)."""
+    reason = execution.refusal(here) or execution.refusal(there)
+    if reason is not None:
+        return reason
+    kind = definition_kind(there)
+    if kind is None or entry.is_dir(follow_symlinks=False):
+        return None
+    data = _read_moved_definition(entry.path)
+    if data is None:
+        return f"it would arrive as a {kind} definition, and it is not a plain file"
+    return definition_refusal(kind, None, data)
+
+
+def _read_moved_definition(path: str) -> bytes | None:
+    """A file that is about to move, read without following a link; None if it is a link,
+    not a regular file, hard-linked, or too large."""
+    try:
+        fd = os.open(path, _OPEN_FLAGS)
+    except OSError:
+        return None
+    try:
+        opened = os.fstat(fd)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_nlink != 1
+            or opened.st_size > MAX_CONFIGURATION_BYTES
+        ):
+            return None
+        return _read_up_to(fd, MAX_CONFIGURATION_BYTES)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def _refuse_contents(
     real_source: str,
     source_parts: Sequence[str],
     source: str,
     destination_parts: Sequence[str],
+    *,
+    extra: Callable[[Sequence[str], Sequence[str], os.DirEntry[str]], str | None] | None = None,
 ) -> None:
     """Refuse moving a directory that holds anything moving it alone would be refused for:
     credential files, repository metadata, credential or generated directories, Claude Code
@@ -748,8 +897,11 @@ def _refuse_contents(
                 )
             entry_parts = [*parts, entry.name]
             inner_parts = entry_parts[len(source_parts) :]
-            reason = refusal(entry_parts, Operation.MODIFY) or refusal(
-                [*destination_parts, *inner_parts], Operation.CREATE
+            arriving = [*destination_parts, *inner_parts]
+            reason = (
+                refusal(entry_parts, Operation.MODIFY)
+                or refusal(arriving, Operation.CREATE)
+                or (extra(entry_parts, arriving, entry) if extra is not None else None)
             )
             if reason is not None:
                 inner = "/".join(inner_parts)
