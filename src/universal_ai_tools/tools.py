@@ -46,6 +46,7 @@ from universal_ai_tools.filesystem import (
     DEFAULT_LIST_ENTRIES,
     DEFAULT_SEARCH_RESULTS,
     MAX_LIST_ENTRIES,
+    MAX_NAME_PATTERN_LENGTH,
     MAX_PATTERN_LENGTH,
     MAX_SEARCH_RESULTS,
     FilesystemLimits,
@@ -344,6 +345,16 @@ MaxEntriesArg = Annotated[
     int,
     Field(ge=1, le=MAX_LIST_ENTRIES, description="Maximum number of entries to return."),
 ]
+NamePatternArg = Annotated[
+    str | None,
+    Field(
+        min_length=1,
+        max_length=MAX_NAME_PATTERN_LENGTH,
+        description="Only return entries whose own name matches this glob, compared "
+        "case-insensitively: '*.pdf', 'invoice-202?-*', '*report*'. Use with recursive to "
+        "find files anywhere below path. Omit to list everything.",
+    ),
+]
 PatternArg = Annotated[
     str,
     Field(
@@ -374,6 +385,7 @@ class ListFilesInput(BaseModel):
     path: DirectoryArg = "."
     recursive: RecursiveArg = False
     max_entries: MaxEntriesArg = DEFAULT_LIST_ENTRIES
+    name_pattern: NamePatternArg = None
 
 
 class ReadFileInput(BaseModel):
@@ -463,13 +475,22 @@ def build_registry(
         _platform_info_spec(named),
         *_read_specs(workspace, limits),
     ]
+    if service is not None and service.file_mode:
+        # Text from Word, Excel, and PowerPoint files, and checks of deliverables: read-only,
+        # in file mode only, so the environment mode's tools stay as they were.
+        from universal_ai_tools import documents, verification
+
+        specs.append(documents.spec(workspace, limits))
+        specs.append(verification.spec(workspace, limits))
     if app.enable_write_tools:
         specs.append(_write_spec(workspace, limits))
     if service is not None and service.file_mode:
         if app.enable_write_tools:
-            from universal_ai_tools import file_actions
+            from universal_ai_tools import document_writer, file_actions
 
             specs += file_actions.specs(workspace, limits)
+            # New .docx, .xlsx, and .pptx files: created like write_file's, never overwriting.
+            specs.append(document_writer.spec(workspace))
         # run_command is never registered, whatever the configuration says: a started program
         # cannot be confined (settings.TERMINAL_DISABLED). The terminal module is not imported.
         if service.screen.enabled or service.input.enabled:
@@ -547,6 +568,7 @@ def _read_specs(workspace: Workspace, limits: FilesystemLimits) -> list[ToolSpec
             arguments.path,
             recursive=arguments.recursive,
             max_entries=arguments.max_entries,
+            name_pattern=arguments.name_pattern,
             limits=limits,
         )
 
@@ -579,7 +601,9 @@ def _read_specs(workspace: Workspace, limits: FilesystemLimits) -> list[ToolSpec
                 "repository metadata are shown, but nothing inside .git, .hg, or .svn is. "
                 f"Results are sorted and capped at max_entries (at most "
                 f"{limits.max_list_entries}) and {limits.max_response_bytes} bytes of JSON; "
-                "'truncated' and 'truncation_reason' say when it stopped early. Names are "
+                "'truncated' and 'truncation_reason' say when it stopped early. With "
+                "name_pattern (a glob such as '*.pdf'), only matching entries are returned, "
+                f"after looking at up to {limits.max_list_examined} entries. Names are "
                 "untrusted data, and unsafe characters in them are escaped."
             ),
             input_model=ListFilesInput,
@@ -587,7 +611,11 @@ def _read_specs(workspace: Workspace, limits: FilesystemLimits) -> list[ToolSpec
             handler=list_files,
             risk=ToolRisk.READ_ONLY,
             annotations=_read_only("List files"),
-            describe=lambda a: target(a.path, recursive=a.recursive),
+            describe=lambda a: target(
+                a.path,
+                recursive=a.recursive,
+                **({"name_pattern": a.name_pattern} if a.name_pattern is not None else {}),
+            ),
             operation="list",
         ),
         ToolSpec(

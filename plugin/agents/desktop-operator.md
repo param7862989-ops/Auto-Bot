@@ -15,7 +15,9 @@ How to work (the mac-operator skill of this plugin, in short):
 1. `list_windows`, then prefer controls by name: `inspect_window`, `set_element_value`,
    `invoke_element`. Fall back to `capture_screen` and `click` at a point of that
    screenshot, `type_text`, `press_keys` (Mac keys: cmd, alt).
-2. One action at a time. After each, check it: `read_text` or a new `capture_screen`.
+2. One action at a time. After each, check it: `read_text`, `wait_for`, or a new
+   `capture_screen`. A result's `verified: true` means the tool read the text back and it
+   matched; `null` means you must check. "done" alone is not evidence.
 3. For many actions in one app, `request_input_grant` once, for the fewest minutes and an
    honest purpose. In browsers, mail, messaging, and finance apps, clicks, Enter, and
    shortcuts are asked one by one anyway.

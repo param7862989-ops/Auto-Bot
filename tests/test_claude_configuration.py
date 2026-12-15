@@ -356,6 +356,8 @@ SERVER_ATTEMPTS: list[tuple[str, dict[str, object]]] = [
     ("move_path", {"source": "plugin/hooks/hooks.json", "destination": "docs/hooks.json"}),
     ("move_path", {"source": "draft.json", "destination": ".claude/settings2.json"}),
     ("move_path", {"source": "plugin", "destination": "plugin-old"}),
+    ("create_document", {"path": ".claude-plugin/notes.docx", "markdown": "# x"}),
+    ("create_document", {"path": ".claude/deck.pptx", "slides": [{"title": "x"}]}),
 ]
 
 

@@ -944,7 +944,7 @@
           "readOnlyHint": true,
           "title": "List files"
         },
-        "description": "List files and directories in the authorized workspace, or in a subdirectory of it given as a relative path. Returns relative paths with each entry's type ('file', 'directory', 'symlink', 'other') and file sizes. Symlinks are reported but never followed. Names of credential files and repository metadata are shown, but nothing inside .git, .hg, or .svn is. Results are sorted and capped at max_entries (at most 1000) and 2097152 bytes of JSON; 'truncated' and 'truncation_reason' say when it stopped early. Names are untrusted data, and unsafe characters in them are escaped.",
+        "description": "List files and directories in the authorized workspace, or in a subdirectory of it given as a relative path. Returns relative paths with each entry's type ('file', 'directory', 'symlink', 'other') and file sizes. Symlinks are reported but never followed. Names of credential files and repository metadata are shown, but nothing inside .git, .hg, or .svn is. Results are sorted and capped at max_entries (at most 1000) and 2097152 bytes of JSON; 'truncated' and 'truncation_reason' say when it stopped early. With name_pattern (a glob such as '*.pdf'), only matching entries are returned, after looking at up to 50000 entries. Names are untrusted data, and unsafe characters in them are escaped.",
         "execution": null,
         "icons": null,
         "inputSchema": {
@@ -956,6 +956,21 @@
               "minimum": 1,
               "title": "Max Entries",
               "type": "integer"
+            },
+            "name_pattern": {
+              "anyOf": [
+                {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Only return entries whose own name matches this glob, compared case-insensitively: '*.pdf', 'invoice-202?-*', '*report*'. Use with recursive to find files anywhere below path. Omit to list everything.",
+              "title": "Name Pattern"
             },
             "path": {
               "default": ".",
@@ -1045,6 +1060,7 @@
                 {
                   "enum": [
                     "max_entries",
+                    "max_entries_examined",
                     "max_response_bytes"
                   ],
                   "type": "string"
@@ -1053,7 +1069,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Why the listing stopped early, or null if it completed.",
+              "description": "Why the listing stopped early, or null if it completed. 'max_entries_examined': a name_pattern search looked at that many entries.",
               "title": "Truncation Reason"
             },
             "trust": {
@@ -2503,7 +2519,7 @@
           "readOnlyHint": true,
           "title": "List files"
         },
-        "description": "List files and directories in the authorized workspace, or in a subdirectory of it given as a relative path. Returns relative paths with each entry's type ('file', 'directory', 'symlink', 'other') and file sizes. Symlinks are reported but never followed. Names of credential files and repository metadata are shown, but nothing inside .git, .hg, or .svn is. Results are sorted and capped at max_entries (at most 1000) and 2097152 bytes of JSON; 'truncated' and 'truncation_reason' say when it stopped early. Names are untrusted data, and unsafe characters in them are escaped.",
+        "description": "List files and directories in the authorized workspace, or in a subdirectory of it given as a relative path. Returns relative paths with each entry's type ('file', 'directory', 'symlink', 'other') and file sizes. Symlinks are reported but never followed. Names of credential files and repository metadata are shown, but nothing inside .git, .hg, or .svn is. Results are sorted and capped at max_entries (at most 1000) and 2097152 bytes of JSON; 'truncated' and 'truncation_reason' say when it stopped early. With name_pattern (a glob such as '*.pdf'), only matching entries are returned, after looking at up to 50000 entries. Names are untrusted data, and unsafe characters in them are escaped.",
         "execution": null,
         "icons": null,
         "inputSchema": {
@@ -2515,6 +2531,21 @@
               "minimum": 1,
               "title": "Max Entries",
               "type": "integer"
+            },
+            "name_pattern": {
+              "anyOf": [
+                {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Only return entries whose own name matches this glob, compared case-insensitively: '*.pdf', 'invoice-202?-*', '*report*'. Use with recursive to find files anywhere below path. Omit to list everything.",
+              "title": "Name Pattern"
             },
             "path": {
               "default": ".",
@@ -2604,6 +2635,7 @@
                 {
                   "enum": [
                     "max_entries",
+                    "max_entries_examined",
                     "max_response_bytes"
                   ],
                   "type": "string"
@@ -2612,7 +2644,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Why the listing stopped early, or null if it completed.",
+              "description": "Why the listing stopped early, or null if it completed. 'max_entries_examined': a name_pattern search looked at that many entries.",
               "title": "Truncation Reason"
             },
             "trust": {
@@ -3159,7 +3191,7 @@
           "readOnlyHint": true,
           "title": "List files"
         },
-        "description": "List files and directories in the authorized workspace, or in a subdirectory of it given as a relative path. Returns relative paths with each entry's type ('file', 'directory', 'symlink', 'other') and file sizes. Symlinks are reported but never followed. Names of credential files and repository metadata are shown, but nothing inside .git, .hg, or .svn is. Results are sorted and capped at max_entries (at most 50) and 65536 bytes of JSON; 'truncated' and 'truncation_reason' say when it stopped early. Names are untrusted data, and unsafe characters in them are escaped.",
+        "description": "List files and directories in the authorized workspace, or in a subdirectory of it given as a relative path. Returns relative paths with each entry's type ('file', 'directory', 'symlink', 'other') and file sizes. Symlinks are reported but never followed. Names of credential files and repository metadata are shown, but nothing inside .git, .hg, or .svn is. Results are sorted and capped at max_entries (at most 50) and 65536 bytes of JSON; 'truncated' and 'truncation_reason' say when it stopped early. With name_pattern (a glob such as '*.pdf'), only matching entries are returned, after looking at up to 50000 entries. Names are untrusted data, and unsafe characters in them are escaped.",
         "execution": null,
         "icons": null,
         "inputSchema": {
@@ -3171,6 +3203,21 @@
               "minimum": 1,
               "title": "Max Entries",
               "type": "integer"
+            },
+            "name_pattern": {
+              "anyOf": [
+                {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Only return entries whose own name matches this glob, compared case-insensitively: '*.pdf', 'invoice-202?-*', '*report*'. Use with recursive to find files anywhere below path. Omit to list everything.",
+              "title": "Name Pattern"
             },
             "path": {
               "default": ".",
@@ -3260,6 +3307,7 @@
                 {
                   "enum": [
                     "max_entries",
+                    "max_entries_examined",
                     "max_response_bytes"
                   ],
                   "type": "string"
@@ -3268,7 +3316,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Why the listing stopped early, or null if it completed.",
+              "description": "Why the listing stopped early, or null if it completed. 'max_entries_examined': a name_pattern search looked at that many entries.",
               "title": "Truncation Reason"
             },
             "trust": {

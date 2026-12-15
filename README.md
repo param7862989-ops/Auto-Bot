@@ -38,8 +38,9 @@ changes something needs **your approval**.
 
 | Capability | Tools | Risk | Approval (default) |
 | --- | --- | --- | --- |
-| Always on | `get_platform_info`, `list_files`, `read_file`, `search_files` | read-only | none |
-| `[filesystem] write` | `write_file` (new files), `edit_file`, `create_directory`, `move_path` | create / modify | every call |
+| Always on | `get_platform_info`, `list_files` (with `name_pattern` to find files by name), `read_file`, `search_files` | read-only | none |
+| Always on (file mode) | `read_document`: the text of a `.docx`, `.xlsx`, or `.pptx` file, read in memory; `verify_files`: whether files exist, open as their format, and hold the expected text | read-only | none |
+| `[filesystem] write` | `write_file` (new files), `edit_file`, `create_directory`, `move_path`; in file mode `create_document` (a new `.docx`, `.xlsx`, or `.pptx`) | create / modify | every call |
 | `[sandbox] enabled` | `run_in_sandbox`: a command in a throwaway, locked-down Docker container | execute | every call, always |
 | `[terminal] enabled` | **Disabled for safety**: `true` is refused (see [Command execution](#command-execution-disabled)) | execute | - |
 | `[screen] enabled` | `list_windows`, `capture_screen`, `inspect_window`, `read_text`, `read_table`, `wait_for` | observe | once per session |
@@ -164,8 +165,9 @@ stays the planner; the plugin adds instructions, not code:
 | `mac-operator` | Desktop apps through the screen and input tools, verified step by step |
 | `file-organizer` | Inventory, duplicates, a plan you approve, moves and renames, a report |
 | `browser-operator` | Browser tasks: Claude in Chrome first, the desktop tools otherwise |
-| `autonomous-researcher` | Structured research with sources it actually opened |
-| `document-creator` | Reports, Word, Excel, PowerPoint, PDF (via the document skills), Markdown |
+| `autonomous-researcher` | Structured research with sources it actually opened, facts kept apart from assumptions |
+| `document-creator` | Reports, Word, Excel, PowerPoint (`create_document`), Markdown and CSV; PDF only through the session's document skills |
+| `workflow-runner` | Multi-step requests: a plan, one task per step in Claude Code's task list, each step checked, nothing consequential done twice |
 
 Agents: `desktop-operator` (only this server's tools, no Bash) and `research-analyst`
 (web search and reading only). The plugin also registers the same server and guard hooks as
@@ -632,6 +634,7 @@ returned.
 | `path`        | string  | `"."`   | Directory to list.                                                |
 | `recursive`   | boolean | `false` | Depth-first listing of all descendants.                           |
 | `max_entries` | integer | `200`   | 1 to 1000.                                                        |
+| `name_pattern` | string | none    | Only entries whose own name matches this glob, such as `*.pdf`. Case is ignored; 1 to 100 characters, no `/` or `\`. Use with `recursive` to find files anywhere below `path`. |
 
 Returns `{path, entries: [{path, type, size_bytes}], truncated, truncation_reason,
 skipped_directories, trust}`. `type` is `file`, `directory`, `symlink`, or `other`. Entries
@@ -639,7 +642,8 @@ are sorted by name. Symlinks are listed but never
 followed. In a recursive listing, [excluded directories](#excluded-directories) appear as
 entries but are not descended into. Excluded and unreadable directories are counted in
 `skipped_directories`. `truncated` is `true` when the listing stopped early, and
-`truncation_reason` says why: `max_entries` or `max_response_bytes`.
+`truncation_reason` says why: `max_entries`, `max_response_bytes`, or `max_entries_examined`
+(a `name_pattern` search stops after looking at 50,000 entries).
 
 #### `read_file`
 
@@ -864,7 +868,33 @@ With `[filesystem] write = true` the server also offers, each needing approval:
   itself, and checks both ends against the policy. `verified` reports that the item is at
   the destination and gone from the source.
 
+- **`create_document`** (file mode) `{path, title?, markdown | sheets | slides}`: a new Word,
+  Excel, or PowerPoint file, chosen by the extension, built with the standard library (no
+  Office, no extra package). `.docx` takes Markdown (headings, paragraphs, bold, italic, code,
+  bulleted and numbered lists, tables, quotes, code blocks); `.xlsx` takes sheets of rows
+  (text, numbers, true/false, empty; the first row bold and frozen as a header unless
+  `header` is false); `.pptx` takes slides (a title with a subtitle, or with up to 40
+  bullets in three levels). Text is always text: a cell that starts with `=` is never a
+  formula, and the file holds no macros or links to other files. Like `write_file` it never
+  overwrites, and the same path rules apply. The approval shows the complete content, so one
+  document holds what the dialog can show (Claude Code's: 200 lines and 20,000 characters);
+  split larger work into several files. After writing, the file is read back: `verified` is
+  true only if the bytes are those written, it opens as its format, and every heading, sheet
+  name, or slide title is found.
+
 There is no delete tool. To tidy up, Claude can move items into a folder.
+
+#### Checking files: `verify_files`
+
+`verify_files` (file mode, read-only, no approval) `{files: [{path, contains?, min_bytes = 1,
+min_sections?}], case_sensitive = false}` checks up to 20 files in one call and reports each
+one, whatever happens to the others: whether it exists, its size and SHA-256, whether a
+`.docx`, `.xlsx`, or `.pptx` opens (and how many sections: sheets, slides, or 1), and which of
+the expected texts are missing (whitespace and, by default, case are ignored). `all_ok` is
+true only when every file passes. A refused path is reported as refused, never as missing.
+It reads at most 100 MiB in one call. Text formats and Office files are checked for content;
+other files (PDF, images) only for existence and size. Claude uses it before reporting a
+file as made, and before redoing a step that may already have run.
 
 ## Requirements
 
@@ -935,6 +965,9 @@ src/universal_ai_tools/
   trusted.py       the server's own code, Python, and configuration, which nothing changes
   filesystem.py    list_files, read_file, search_files, write_file
   file_actions.py  edit_file, create_directory, move_path
+  documents.py     read_document: .docx, .xlsx, .pptx read in memory, bounded
+  document_writer.py  create_document: new .docx, .xlsx, .pptx, read back after writing
+  verification.py  verify_files: existence, format, and expected text, for many files
   terminal.py      run_command: disabled, never registered or imported (kept for later)
   sandbox.py       run_in_sandbox: commands in a locked-down Docker container
   tools.py         tool registry: every tool's definition, risk, and approval description
@@ -958,15 +991,20 @@ docs/              architecture and threat model
 
 ## What is implemented and tested
 
-On macOS 26.6, Apple Silicon, APFS: **2119 tests pass**; lint and strict type checks are
-clean; the mutation check (each safeguard removed in turn) is killed by a test for every
-mutant but one timing-dependent race mutant (see [docs/architecture.md](docs/architecture.md)).
+On macOS 26.6, Apple Silicon, APFS: **2921 tests pass** (2 skipped: Docker not running, and a
+case-sensitive-volume test); lint and strict type checks are
+clean; in the latest full mutation check (each safeguard removed in turn, 2026-12-15) the
+tests killed **533 of 533** mutants. One of them depends on the timing of a race, so another
+run may miss it (see [docs/architecture.md](docs/architecture.md)).
 "Live" below means run on a real Mac, on the real screen.
 
 | Capability | State | Evidence |
 | --- | --- | --- |
 | Read, list, search files | Implemented, tested | Security suite on APFS: policy, symlinks, hard links, case-insensitive names, real path read back (and refused when it cannot be), concurrent attacks with atomic swaps |
 | `write_file`, `edit_file`, `create_directory`, `move_path` | Implemented, tested | `test_file_actions.py`, approval and audit over MCP and real stdio; moves never overwrite (`RENAME_EXCL`), a rename that only changes case works |
+| `create_document` (Word, Excel, PowerPoint) | Implemented, tested | `test_document_writer.py`: every part typed and every relationship resolved, round trips through `read_document`, no formula ever written, refusals before approval; macOS `textutil` reads the `.docx`. Checked once by hand with Quick Look thumbnails (`qlmanage`). **Not yet opened in Word, Excel, PowerPoint, Pages, Numbers, or Keynote** |
+| `verify_files` | Implemented, tested | `test_verify_files.py`: missing, refused, linked, damaged, and binary files each reported, never as passed |
+| Multi-step workflows (`workflow-runner`) | Tested with **simulated** steps | `test_workflows.py`: research to report, documents to spreadsheet, websites to document, fix and test a project, a resumed run, a denied approval, a retried recoverable failure; web pages, the browser, and Claude Code's Bash are stand-ins. **Not yet run live in Claude Code** |
 | Approval: client dialog (elicitation) | Implemented, tested | Both MCP generations with the SDK client; live: Claude Code (2.1.319, 2.1.332) headless cancels it, and the write is refused |
 | Approval: Mac dialog | Implemented, tested | **Live 2026-11-29**: each button pressed by its label through Accessibility: Don't Allow is read as no, Allow as yes; a person's click on Allow read as yes; the alert withdrawn on time-out counts as no |
 | Approval prompt shows the complete, exact request | Implemented, tested | `test_approval_integrity.py`. Not verified: that real clients display 200-line prompts in full |
@@ -988,6 +1026,8 @@ mutant but one timing-dependent race mutant (see [docs/architecture.md](docs/arc
 ## Not implemented yet
 
 - Deleting files or directories, and overwriting a whole file in one call
+- Office documents beyond text: images, charts, formulas, speaker notes, comments, editing
+  an existing document; creating PDF files (the session's PDF skill, if installed)
 - Launching an app with a document or arguments (`launch_app` opens it empty)
 - Approval rules finer than per capability (for example, auto-approving `pytest` only)
 - Commands on the Mac itself: they run only in the Docker sandbox

@@ -119,6 +119,12 @@ def file_mode_instructions(service: ServiceConfig, registry: ToolRegistry) -> st
         "for in a dialog. A call that is not approved fails with an error and has no effect; "
         "tell the user instead of retrying it.",
     ]
+    if "verify_files" in registry.names:
+        parts.append(
+            "Before you report files as made or changed, and before you redo a step that may "
+            "already have run, check the files with `verify_files`: it says whether each one "
+            "exists, opens as its format, and contains the expected text."
+        )
     if "run_in_sandbox" in registry.names:
         parts.append(
             "Commands run only through `run_in_sandbox`, inside a throwaway Docker container "

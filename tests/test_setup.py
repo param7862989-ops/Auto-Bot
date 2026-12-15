@@ -394,7 +394,7 @@ def test_doctor_passes_a_complete_setup_with_a_live_handshake(
 
     out = capfd.readouterr().out
     assert code == 0, out
-    assert "ok    live MCP handshake: 8 tools" in out
+    assert "ok    live MCP handshake: 11 tools" in out
     assert "0 failure(s)" in out
     events = [record["event"] for record in read_records(config.parent / "audit.jsonl")]
     assert "doctor" in events

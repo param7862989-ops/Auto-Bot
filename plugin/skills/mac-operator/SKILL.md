@@ -60,8 +60,12 @@ Universal AI Tools MCP server (named `mcp__universal-ai-tools__<tool>`, or
   if the app capitalized a word, say so rather than retyping endlessly.
 
 ## Verify
+Every input result has `verified`: `true` only when the tool read the result back from the
+app and it matched (typed or set text); `null` means not checked, so check it yourself.
+"done" only means the input was sent; never report success on that alone.
 After typing: `read_text` on the field or a new `capture_screen`. After a click or key: a
-new `capture_screen` (old capture_ids expire after 5 minutes). At the end, check the goal
+new `capture_screen` or `wait_for` the control or window that should appear (old
+capture_ids expire after 5 minutes). At the end, check the goal
 state itself (the saved document, the sent message in Sent), not only that calls returned.
 
 ## Done when

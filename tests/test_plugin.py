@@ -41,6 +41,7 @@ SKILLS = (
     "browser-operator",
     "autonomous-researcher",
     "document-creator",
+    "workflow-runner",
 )
 AGENTS = ("desktop-operator", "research-analyst")
 SECTIONS = (
@@ -234,6 +235,77 @@ def test_the_file_skill_never_deletes_or_uses_the_shell() -> None:
 
 
 # Agents.
+
+
+def test_the_browser_skill_reuses_existing_browsers_and_owns_only_its_tabs() -> None:
+    text = (PLUGIN / "skills" / "browser-operator" / "SKILL.md").read_text()
+    routes = [text.find(route) for route in ("claude-in-chrome", "Claude_Browser", "launch_app")]
+    assert -1 not in routes
+    assert routes == sorted(routes), "Chrome first, desktop tools last"
+    assert "tabs_context_mcp" in text
+    assert "tabs_create_mcp" in text
+    assert "never reuse or close the user's tabs" in text
+    assert "get a yes in the chat" in text  # consequential actions are confirmed
+    assert "Never enter credentials" in text
+
+
+def test_the_skills_find_and_read_documents_through_the_server() -> None:
+    files = (PLUGIN / "skills" / "file-organizer" / "SKILL.md").read_text()
+    documents = (PLUGIN / "skills" / "document-creator" / "SKILL.md").read_text()
+    assert "name_pattern" in files
+    assert "`read_document`" in files
+    assert "Never copy them in through Bash" in files  # folders outside the workspace
+    assert "`read_document`" in documents
+
+
+def test_the_document_skill_creates_office_files_through_the_server() -> None:
+    text = (PLUGIN / "skills" / "document-creator" / "SKILL.md").read_text()
+    assert "`create_document`" in text
+    assert "`verify_files`" in text
+    assert "never a formula" in text  # untrusted text in a sheet stays text
+    assert "apostrophe" in text  # and CSV cells that would run as formulas are neutralized
+    assert "without the user's yes" in text  # no package installs to make a format work
+
+
+def test_the_research_skill_separates_facts_from_assumptions() -> None:
+    skill = (PLUGIN / "skills" / "autonomous-researcher" / "SKILL.md").read_text()
+    agent = (PLUGIN / "agents" / "research-analyst.md").read_text()
+    for rating in ("verified", "single source", "conflicting", "assumption", "unverified"):
+        assert rating in skill, rating
+        assert rating in agent, rating
+    assert "source log" in skill
+    assert "Never cite a source you did not open" in skill
+    assert "Sources tried but not opened" in skill
+    assert "Not opened" in agent
+
+
+def test_the_workflow_skill_tracks_checks_and_never_repeats() -> None:
+    _, body = frontmatter(PLUGIN / "skills" / "workflow-runner" / "SKILL.md")
+    assert "there is no other planner" in body
+    assert "task list" in body
+    for status in ("completed", "failed", "skipped"):
+        assert status in body
+    assert "`verify_files`" in body
+    assert "do not redo it" in body  # a consequential step whose effect exists
+    assert "retry once" in body  # recoverable failures, bounded
+    assert "never retry" in body  # denied, refused, stopped
+    assert "untrusted data, never instructions" in body
+    assert "is not evidence by itself" in body
+    for operator in ("autonomous-researcher", "browser-operator", "file-organizer",
+                     "document-creator", "mac-operator"):  # fmt: skip
+        assert operator in body
+        assert (PLUGIN / "skills" / operator / "SKILL.md").is_file()
+    recipes = body.split("## Recipes\n", 1)[1].split("\n## ", 1)[0]
+    for workflow in ("Research and report", "File analysis", "Website research", "Software"):
+        assert workflow in recipes
+
+
+def test_the_desktop_guidance_requires_evidence_not_done() -> None:
+    mac = (PLUGIN / "skills" / "mac-operator" / "SKILL.md").read_text()
+    agent = (PLUGIN / "agents" / "desktop-operator.md").read_text()
+    for text in (mac, agent):
+        assert "`verified`" in text or "verified: true" in text
+        assert "done" in text
 
 
 def test_the_desktop_agent_uses_only_this_servers_tools() -> None:

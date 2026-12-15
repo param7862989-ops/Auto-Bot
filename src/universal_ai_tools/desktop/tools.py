@@ -256,8 +256,15 @@ class InputResult(BaseModel):
     action: str
     window_id: int
     window_title: str
-    done: bool
+    done: bool = Field(description="The input was sent. This alone does not show its effect.")
     detail: str
+    verified: bool | None = Field(
+        default=None,
+        description="True: the result was read back from the application and matches what "
+        "was asked (typed or set text). null: not checked (clicks, keys, scrolling, a field "
+        "that cannot be read); check it yourself with a screenshot, read_text, or wait_for. "
+        "A read-back that does not match is an error, not false.",
+    )
     hint: str = Field(
         default="Take a new screenshot to see the effect before the next step.",
         description="Input is not verified by itself.",
@@ -992,20 +999,28 @@ class Desktop:
     # the front (approval moved the focus), checks once more, and only then sends input.
 
     def _act(
-        self, window_id: int, action: Callable[[WindowInfo], str], *, tool: str
+        self,
+        window_id: int,
+        action: Callable[[WindowInfo], str | tuple[str, bool]],
+        *,
+        tool: str,
     ) -> InputResult:
+        """Run ``action`` on the window; it returns what it did, and with ``True`` when it
+        read the result back from the application and it matched."""
         release = self._backend.input_lock()
         if release is None:
             raise InputRefused("another Universal AI Tools process is sending input; try again")
         try:
             window = self.target(window_id, tool=tool)
-            detail = action(window)
+            outcome = action(window)
+            detail, verified = outcome if isinstance(outcome, tuple) else (outcome, None)
             return InputResult(
                 action="input",
                 window_id=window_id,
                 window_title=escape_line(window.title)[:300],
                 done=True,
                 detail=detail,
+                verified=verified,
             )
         finally:
             release()
@@ -1054,7 +1069,7 @@ class Desktop:
         return self._act(arguments.window_id, run, tool="scroll")
 
     def type_text(self, arguments: TypeTextInput) -> InputResult:
-        def run(window: WindowInfo) -> str:
+        def run(window: WindowInfo) -> str | tuple[str, bool]:
             self._bring_to_front(window)
             why: list[str] = []
 
@@ -1089,13 +1104,17 @@ class Desktop:
                     "be read; check with a screenshot)"
                 )
             after = self._backend.focused_text()
+            matched = (
+                f"typed {typed} characters; the field's text was read back and matches",
+                True,
+            )
             for _ in range(TYPING_CHECK_TRIES):
                 if typing_arrived(before, after, arguments.text):
-                    return f"typed {typed} characters; the field's text was read back and matches"
+                    return matched
                 self._sleep(TYPING_CHECK_PAUSE_SECONDS)  # the application may still be busy
                 after = self._backend.focused_text()
             if typing_arrived(before, after, arguments.text):
-                return f"typed {typed} characters; the field's text was read back and matches"
+                return matched
             if only_case_changed(before, after, arguments.text):
                 raise ToolCallError(
                     f"typed {typed} characters, but the application changed their "
@@ -1241,7 +1260,7 @@ class Desktop:
         inspection, remembered = self._lookup(window_id, inspection_id, element_id)
         pid = inspection.pid
 
-        def run(window: WindowInfo) -> str:
+        def run(window: WindowInfo) -> str | tuple[str, bool]:
             if window.pid != pid:
                 raise InputRefused("the window now belongs to another program; inspect it again")
             try:
@@ -1271,10 +1290,39 @@ class Desktop:
                     f"{action} sent to {what}; the application is still handling it (it may "
                     "be showing a dialog)"
                 )
+            if action == "set_value":
+                return self._read_back_value(remembered.handle, value or "", what)
             return f"{action} done on {what}"
 
         tool = "set_element_value" if action == "set_value" else "invoke_element"
         return self._act(window_id, run, tool=tool)
+
+    def _read_back_value(self, handle: int, value: str, what: str) -> str | tuple[str, bool]:
+        """After setting a field's value, read it back: a match is verified; a field that
+        shows other text is an error, since the application did not take the value as given."""
+
+        def lines(text: str) -> str:
+            return text.replace("\r\n", "\n").replace("\r", "\n")
+
+        shown = ""
+        for attempt in range(TYPING_CHECK_TRIES + 1):
+            if attempt:
+                self._sleep(TYPING_CHECK_PAUSE_SECONDS)  # the application may still be busy
+            try:
+                shown = self._backend.element_text(handle, len(value) + 1)
+            except OSError:
+                return (
+                    f"set_value done on {what} (not checked: its text cannot be read back; "
+                    "check with a screenshot)"
+                )
+            if lines(shown) == lines(value):
+                return f"set_value done on {what}; its text was read back and matches", True
+        raise ToolCallError(
+            f"the value was set on {what}, but it now shows different text "
+            f"({len(shown)} characters read back, {len(value)} set): the application changed "
+            "or rejected it (formatting, a length limit, validation). Check with read_text or "
+            "a screenshot before going on."
+        )
 
     # Reading, waiting, launching.
 

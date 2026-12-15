@@ -16,6 +16,7 @@ could hide text or drive a terminal are escaped. Each result also stays within
 
 from __future__ import annotations
 
+import fnmatch
 import re
 import time
 from collections.abc import Callable, Iterator
@@ -45,12 +46,14 @@ DEFAULT_LIST_ENTRIES = 200
 MAX_SEARCH_RESULTS = 500
 DEFAULT_SEARCH_RESULTS = 100
 MAX_PATTERN_LENGTH = 200
+MAX_NAME_PATTERN_LENGTH = 100
 
 # Stands in for every count in a result while measuring its fixed part.
 _LARGEST_COUNT = 10**18
 
 EntryType = Literal["file", "directory", "symlink", "other"]
 Trust = Literal["untrusted"]
+ListStop = Literal["max_entries", "max_entries_examined", "max_response_bytes"]
 SearchStop = Literal["max_results", "max_files_scanned", "time_limit", "max_response_bytes"]
 
 
@@ -59,6 +62,7 @@ class FilesystemLimits:
     """Resource limits for the filesystem tools."""
 
     max_list_entries: int = MAX_LIST_ENTRIES
+    max_list_examined: int = 50_000
     max_read_bytes: int = 1024 * 1024
     max_pattern_length: int = MAX_PATTERN_LENGTH
     max_search_results: int = MAX_SEARCH_RESULTS
@@ -97,8 +101,9 @@ class ListFilesResult(BaseModel):
     path: str = Field(description="The listed directory, relative to the workspace root.")
     entries: list[FileEntry] = Field(description="Entries in sorted, depth-first order.")
     truncated: bool = Field(description="True if the listing stopped early.")
-    truncation_reason: Literal["max_entries", "max_response_bytes"] | None = Field(
-        description="Why the listing stopped early, or null if it completed."
+    truncation_reason: ListStop | None = Field(
+        description="Why the listing stopped early, or null if it completed. "
+        "'max_entries_examined': a name_pattern search looked at that many entries."
     )
     skipped_directories: int = Field(
         description="Directories not descended into during a recursive listing because they "
@@ -178,10 +183,17 @@ def list_files(
     *,
     recursive: bool = False,
     max_entries: int = DEFAULT_LIST_ENTRIES,
+    name_pattern: str | None = None,
     limits: FilesystemLimits = DEFAULT_LIMITS,
 ) -> ListFilesResult:
-    """List a directory inside the workspace without following links."""
+    """List a directory inside the workspace without following links.
+
+    With ``name_pattern`` (a glob such as ``*.pdf``, compared case-insensitively with each
+    entry's own name), only matching entries are returned; at most
+    ``limits.max_list_examined`` entries are looked at.
+    """
     limit = _bounded(max_entries, limits.max_list_entries, "max_entries")
+    matches = _name_matcher(name_pattern)
     start = workspace.resolve(path)
     if not start.is_dir:
         raise WorkspaceError(f"not a directory: '{start.relative}'")
@@ -199,11 +211,19 @@ def list_files(
     )
     walk = _Walk(workspace, start, recursive=recursive)
     entries: list[FileEntry] = []
-    reason: Literal["max_entries", "max_response_bytes"] | None = None
+    reason: ListStop | None = None
+    examined = 0
     for item in walk:
         if len(entries) == limit:
             reason = "max_entries"
             break
+        if matches is not None:
+            if examined == limits.max_list_examined:
+                reason = "max_entries_examined"
+                break
+            examined += 1
+            if not matches(item.parts[-1]):
+                continue
         kind = _entry_type(item)
         entry = FileEntry(
             path=escape_line(item.relative),
@@ -486,6 +506,18 @@ class _Walk:
                 stack.append(iter(self._workspace.scan_directory(item)))
             except WorkspaceError:
                 self.unreadable += 1
+
+
+def _name_matcher(pattern: str | None) -> Callable[[str], bool] | None:
+    """A case-insensitive glob test for one name (APFS ignores case), or None for all."""
+    if pattern is None:
+        return None
+    if not pattern or len(pattern) > MAX_NAME_PATTERN_LENGTH:
+        raise WorkspaceError(f"name_pattern must be 1 to {MAX_NAME_PATTERN_LENGTH} characters")
+    if "/" in pattern or "\\" in pattern or "\x00" in pattern:
+        raise WorkspaceError("name_pattern matches one name: it may not contain '/' or '\\'")
+    compiled = re.compile(fnmatch.translate(pattern.casefold()))
+    return lambda name: compiled.match(name.casefold()) is not None
 
 
 def _entry_type(item: ResolvedPath) -> EntryType:

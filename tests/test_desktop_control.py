@@ -201,6 +201,7 @@ def test_typing_is_read_back_and_confirmed(backend: FakeBackend, desktop: Deskto
     backend.field = "already here\r\n"
     result = desktop.type_text(TypeTextInput(window_id=1, text="new line\nsecond"))
     assert "read back and matches" in result.detail
+    assert result.verified is True
 
 
 def test_typing_that_arrived_wrong_is_reported_as_a_failure(
@@ -269,6 +270,7 @@ def test_typing_into_an_unreadable_control_says_it_was_not_checked(
 ) -> None:
     result = desktop.type_text(TypeTextInput(window_id=1, text="abc"))
     assert "not checked" in result.detail
+    assert result.verified is None
 
 
 @pytest.mark.parametrize(
@@ -415,6 +417,58 @@ def test_invoking_and_setting_text(backend: FakeBackend, desktop: Desktop) -> No
         ("element", (12, "set_value", "new text")),
         ("element", (14, "toggle", None)),
     ]
+
+
+def test_a_set_value_is_read_back_and_verified(backend: FakeBackend, desktop: Desktop) -> None:
+    backend.texts[12] = "hello"
+    inspection = desktop.inspect(InspectInput(window_id=1)).inspection_id
+
+    result = desktop.act_on_element(1, inspection, "e1", "set_value", "line one\nline two")
+
+    assert result.verified is True
+    assert "read back and matches" in result.detail
+    assert backend.texts[12] == "line one\nline two"
+
+
+def test_a_set_value_the_application_changed_is_an_error(
+    backend: FakeBackend, desktop: Desktop
+) -> None:
+    """Sending the value is not success: the field must show it."""
+    backend.texts[12] = "hello"
+    backend.garble = True
+    inspection = desktop.inspect(InspectInput(window_id=1)).inspection_id
+
+    with pytest.raises(ToolCallError, match="shows different text"):
+        desktop.act_on_element(1, inspection, "e1", "set_value", "new text")
+    assert backend.sent == [("element", (12, "set_value", "new text"))]
+
+
+def test_a_set_value_that_cannot_be_read_back_is_not_verified(
+    backend: FakeBackend, desktop: Desktop
+) -> None:
+    inspection = desktop.inspect(InspectInput(window_id=1)).inspection_id
+
+    result = desktop.act_on_element(1, inspection, "e1", "set_value", "new text")
+
+    assert result.verified is None
+    assert "not checked" in result.detail
+
+
+def test_clicks_keys_and_invokes_are_never_reported_as_verified(
+    backend: FakeBackend, desktop: Desktop
+) -> None:
+    capture = desktop.capture(None)
+    inspection = desktop.inspect(InspectInput(window_id=1)).inspection_id
+
+    results = [
+        desktop.click(ClickInput(window_id=1, capture_id=capture.capture_id, x=10, y=10)),
+        desktop.press_keys(PressKeysInput(window_id=1, keys=["cmd", "s"])),
+        desktop.act_on_element(1, inspection, "e0", "invoke"),
+        desktop.focus(1),
+    ]
+
+    assert [result.verified for result in results] == [None, None, None, None]
+    assert all(result.done for result in results)
 
 
 @pytest.mark.parametrize(

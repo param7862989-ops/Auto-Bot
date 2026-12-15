@@ -95,6 +95,9 @@ class FakeBackend:
 
     def element_action(self, handle: int, action: ElementAction, value: str | None) -> bool:
         self.sent.append(("element", (handle, action, value)))
+        if action == "set_value" and handle in self.texts and self.action_finishes:
+            # A readable field takes the value, or something else when garble is set.
+            self.texts[handle] = "?" * len(value or "") if self.garble else value or ""
         return self.action_finishes
 
     def forget_elements(self, handles: list[int]) -> None:

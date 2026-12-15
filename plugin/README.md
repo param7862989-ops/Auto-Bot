@@ -10,11 +10,36 @@ recorded in the audit log. Claude Code plans and decides; the server only execut
 | `skills/file-organizer` | Inventory, duplicates, a plan you approve, moves and renames, a report |
 | `skills/browser-operator` | Browser tasks via Claude in Chrome, or the desktop tools |
 | `skills/autonomous-researcher` | Structured research with real citations |
-| `skills/document-creator` | Reports, Word, Excel, PowerPoint, PDF, Markdown, saved in the workspace |
+| `skills/document-creator` | Reports, Word, Excel, PowerPoint (`create_document`), Markdown, checked with `verify_files` |
+| `skills/workflow-runner` | Multi-step tasks across the operators: a plan, tracked steps, checks, recovery, an evidence summary |
 | `agents/desktop-operator` | A GUI specialist limited to the Universal AI Tools tools (no Bash) |
 | `agents/research-analyst` | A read-only researcher (web search and fetch, file reading) |
 | `.mcp.json` | The Universal AI Tools server, from the installed runtime |
 | `hooks/hooks.json` | The Claude Code guard (asks before commands, protects settings, audits) |
+
+## Combining the operators
+
+Claude Code plans; each step goes to the skill whose tools fit it. Nothing runs a second
+execution path: files only through this server's file tools, apps only through its desktop
+tools, websites only through Claude in Chrome (or the desktop app's browser).
+
+| Request | How it runs |
+| --- | --- |
+| "Find the PDFs, group them into folders, summarize" | file-organizer: `list_files` with `name_pattern: "*.pdf"`, Read for each PDF's content, a plan you approve, `create_directory` and `move_path`, a report with `write_file`. The folder must be the workspace (or inside it). |
+| "Research three companies, compare their products, write a report" | autonomous-researcher (WebSearch, WebFetch, research-analyst agents), browser-operator for pages that need a real browser, document-creator to save the report in the workspace. |
+| "Open the app, check its state, do the operation" | mac-operator (or the desktop-operator agent): `launch_app`, `list_windows`, `inspect_window`, then actions checked one by one (`verified`, `read_text`, `wait_for`, screenshots). |
+| "Read these documents and compare them in a spreadsheet" | workflow-runner: `list_files` with `name_pattern`, `read_document` per file (one that will not open is a failed step, not the end), `create_document` for the .xlsx (with a sheet of the files left out), `verify_files`. |
+| "Collect this from these websites into a document" | workflow-runner: one task per site through browser-operator (or WebFetch), each value with its URL, document-creator, `verify_files`. |
+| "Find and fix the failing test in this project" | workflow-runner: inspect, edit (Claude Code's Edit in its project, `edit_file` in the workspace), run the tests (Claude Code's Bash under its permissions, or `run_in_sandbox`), report the test output. |
+
+For any multi-step request, the workflow-runner skill keeps the steps in Claude Code's own
+task list (completed, failed, skipped, with evidence), checks each output before marking it
+done, checks whether a consequential step already took effect before running it again, and
+ends with `verify_files` on every deliverable. It is instructions only: Claude Code remains
+the only planner.
+
+Every changing step is approved through the server and recorded in the audit log; the
+emergency stop and input grants apply to every desktop step.
 
 ## Requirements
 

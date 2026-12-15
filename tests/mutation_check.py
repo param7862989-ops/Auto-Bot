@@ -2791,6 +2791,263 @@ MUTANTS: list[Mutant] = [
             ),
         )
     ],
+    # Phase 3A: documents, finding files by name, and desktop read-back.
+    *[
+        Mutant(f"documents: {name}", "documents.py", old, new, ("tests/test_documents.py",))
+        for name, old, new in (
+            ("a DTD is parsed", "        if _DTD.search(data):\n", "        if False:\n"),
+            (
+                "a DTD hidden in another encoding is parsed",
+                '        if b"\\x00" in data or (declared and declared.group(1).lower() not in '
+                "_PLAIN_ENCODINGS):\n",
+                "        if False:\n",
+            ),
+            (
+                "a part may unpack without limit",
+                "        if len(data) > MAX_PART_BYTES:\n",
+                "        if False:\n",
+            ),
+            (
+                "the package may unpack without limit",
+                "        if self._unpacked > MAX_UNPACKED_BYTES:\n",
+                "        if False:\n",
+            ),
+            (
+                "parts are not counted",
+                "        if len(members) > MAX_MEMBERS:\n",
+                "        if False:\n",
+            ),
+            (
+                "a relationship may climb out of the package",
+                '            if not normal.startswith(".."):\n',
+                "            if True:\n",
+            ),
+            (
+                "a plain id is taken for the relationship id",
+                '        if key.startswith("{") and _local(key) == "id":\n',
+                '        if _local(key) == "id":\n',
+            ),
+            (
+                "text is not cut at max_chars",
+                "    content, escaped = escape_text(text[:max_chars])\n",
+                "    content, escaped = escape_text(text)\n",
+            ),
+            (
+                "the response size is not checked",
+                "    if size > limits.max_response_bytes:\n",
+                "    if False:\n",
+            ),
+        )
+    ],
+    *[
+        Mutant(f"name pattern: {name}", FILESYSTEM, old, new, ("tests/test_documents.py",))
+        for name, old, new in (
+            (
+                "a search looks at every entry",
+                "            if examined == limits.max_list_examined:\n",
+                "            if False:\n",
+            ),
+            (
+                "the pattern is ignored",
+                "            if not matches(item.parts[-1]):\n",
+                "            if False:\n",
+            ),
+            (
+                "a pattern may name a path",
+                '    if "/" in pattern or "\\\\" in pattern or "\\x00" in pattern:\n',
+                "    if False:\n",
+            ),
+            (
+                "case matters",
+                "    compiled = re.compile(fnmatch.translate(pattern.casefold()))\n",
+                "    compiled = re.compile(fnmatch.translate(pattern))\n",
+            ),
+        )
+    ],
+    *[
+        Mutant(f"desktop: {name}", DESKTOP, old, new, ("tests/test_desktop_control.py",))
+        for name, old, new in (
+            (
+                "a set value is not read back",
+                '                return self._read_back_value(remembered.handle, value or "", what)\n',
+                '                return f"{action} done on {what}", True\n',
+            ),
+            (
+                "a changed value counts as verified",
+                "            if lines(shown) == lines(value):\n",
+                "            if True:\n",
+            ),
+            (
+                "every input counts as verified",
+                "            detail, verified = outcome if isinstance(outcome, tuple) else (outcome, None)\n",
+                "            detail, verified = outcome if isinstance(outcome, tuple) else (outcome, True)\n",
+            ),
+            (
+                "typing is never reported as verified",
+                '                f"typed {typed} characters; the field\'s text was read back and matches",\n'
+                "                True,\n",
+                '                f"typed {typed} characters; the field\'s text was read back and matches",\n'
+                "                None,\n",
+            ),
+        )
+    ],
+    # Phase 3B: creating Office documents, and checking files before reporting them done.
+    *[
+        Mutant(
+            f"create_document: {name}",
+            "document_writer.py",
+            old,
+            new,
+            ("tests/test_document_writer.py",),
+        )
+        for name, old, new in (
+            (
+                "a content field may not match the format",
+                "        if given != {wanted}:\n",
+                "        if False:\n",
+            ),
+            (
+                "a character XML cannot hold is stored",
+                "    found = _NOT_XML.search(text)\n",
+                "    found = None\n",
+            ),
+            (
+                "text is not escaped for XML",
+                """        text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace(\'"\', "&quot;")\n""",
+                "        text\n",
+            ),
+            (
+                "text that starts with = becomes a formula",
+                """                body, kind = f"<v>{strings.add(text)}</v>", \' t="s"\'\n""",
+                """                body, kind = (f"<f>{_x(text[1:])}</f>", "") if text.startswith("=") else (f"<v>{strings.add(text)}</v>", \' t="s"\')\n""",
+            ),
+            (
+                "a large integer is stored as an inexact number",
+                "            elif isinstance(value, int) and abs(value) < MAX_EXACT_INTEGER:\n",
+                "            elif isinstance(value, int):\n",
+            ),
+            (
+                "a number that is not finite is stored",
+                "            elif isinstance(value, float) and not math.isfinite(value):\n",
+                "            elif False:\n",
+            ),
+            (
+                "cells are not counted",
+                "            if cells > MAX_CELLS:\n",
+                "            if False:\n",
+            ),
+            (
+                "two sheets may share a name",
+                "    if any(other.name.casefold() == sheet.name.casefold() for other in sheets[:index]):\n",
+                "    if False:\n",
+            ),
+            (
+                "a document may be any size",
+                "    if len(data) > MAX_DOCUMENT_BYTES:\n",
+                "    if False:\n",
+            ),
+            (
+                "a read-back that differs counts as verified",
+                "    if found != data:\n",
+                "    if False:\n",
+            ),
+            (
+                "a wrong section count counts as verified",
+                "    if counted != sections:\n",
+                "    if False:\n",
+            ),
+            (
+                "a missing heading counts as verified",
+                "    if missing:\n",
+                "    if False:\n",
+            ),
+            (
+                "the approval leaves the content out",
+                """    details.append(("Content", ExactText(content)))\n""",
+                "",
+            ),
+            (
+                "the audit log records the content",
+                """        audit={"path": arguments.path, "format": document_format, "content_chars": len(content)},\n""",
+                """        audit={"path": arguments.path, "format": document_format, "content": content},\n""",
+            ),
+        )
+    ],
+    *[
+        Mutant(
+            f"verify_files: {name}", "verification.py", old, new, ("tests/test_verify_files.py",)
+        )
+        for name, old, new in (
+            (
+                "missing text is not a failure",
+                "        if missing:\n",
+                "        if False:\n",
+            ),
+            (
+                "a file too small passes",
+                "    if len(data) < expectation.min_bytes:\n",
+                "    if False:\n",
+            ),
+            (
+                "a document that does not open passes",
+                """            problems.append(f"does not open as .{document_format}: {escape_line(str(exc))}")\n""",
+                "            pass\n",
+            ),
+            (
+                "too few sections pass",
+                "        elif sections < expectation.min_sections:\n",
+                "        elif False:\n",
+            ),
+            (
+                "sections are taken as present in any file",
+                "        if sections is None:\n",
+                "        if False:\n",
+            ),
+            (
+                "text that cannot be checked passes",
+                "        if expectation.contains:\n",
+                "        if False:\n",
+            ),
+            (
+                "case always counts or never does",
+                "    return joined if case_sensitive else joined.casefold()\n",
+                "    return joined.casefold()\n",
+            ),
+            (
+                "all_ok ignores failed files",
+                "        all_ok=passed == len(checks),\n",
+                "        all_ok=passed > 0,\n",
+            ),
+            (
+                "one call may read without limit",
+                "    limit = min(MAX_DOCUMENT_BYTES, budget.left)\n",
+                "    limit = MAX_DOCUMENT_BYTES\n",
+            ),
+            ("the read budget is not spent", "    budget.left -= len(data)\n", ""),
+            (
+                "a refused path is reported as existing",
+                """        return failed(f"refused: {escape_line(str(exc))}", exists=None)\n""",
+                """        return failed(f"refused: {escape_line(str(exc))}", exists=True)\n""",
+            ),
+            (
+                "a missing text is reported unescaped",
+                "            escape_line(item)\n",
+                "            item\n",
+            ),
+            (
+                "the response size is not checked",
+                "    if size > limits.max_response_bytes:\n",
+                "    if False:\n",
+            ),
+        )
+    ],
+    Mutant(
+        "server: the instructions do not ask for a check before reporting",
+        SERVER,
+        """    if "verify_files" in registry.names:\n""",
+        "    if False:\n",
+        ("tests/test_file_mode_server.py",),
+    ),
     # A link count is true only when read (macOS CI, concurrent hard-link substitution).
     Mutant(
         "workspace: a read is not verified after reading",

@@ -268,7 +268,7 @@ async def test_filesystem_tool_input_schemas(client: Client) -> None:
     tools = {tool.name: tool for tool in (await client.list_tools()).tools}
 
     list_schema = tools["list_files"].input_schema
-    assert set(list_schema["properties"]) == {"path", "recursive", "max_entries"}
+    assert set(list_schema["properties"]) == {"path", "recursive", "max_entries", "name_pattern"}
     assert list_schema.get("required", []) == []
     assert list_schema["properties"]["max_entries"]["maximum"] == 1000
 

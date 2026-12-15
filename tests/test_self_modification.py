@@ -130,6 +130,9 @@ ATTEMPTS: list[tuple[str, dict[str, object]]] = [
     ("move_path", {"source": "src", "destination": "old-src"}),
     ("move_path", {"source": "runtime-env", "destination": "docs/env"}),
     ("move_path", {"source": "runtime-env/pyvenv.cfg", "destination": "docs/pyvenv.cfg"}),
+    ("create_document", {"path": "src/universal_ai_tools/report.docx", "markdown": "# x\n"}),
+    ("create_document", {"path": "runtime-env/data.xlsx", "sheets": [{"name": "S", "rows": []}]}),
+    ("create_document", {"path": "src/deck.pptx", "slides": [{"title": "x"}]}),
 ]
 
 

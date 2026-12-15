@@ -6,23 +6,34 @@ description: Inspect, categorize, deduplicate, rename, and reorganize files in t
 # File Organizer
 
 ## When to use
-Sorting, renaming, restructuring, or reporting on files in the authorized workspace folder.
-Not for files elsewhere on the Mac: the tools cannot reach them, by design.
+Finding, sorting, renaming, restructuring, or reporting on files in the authorized workspace
+folder ("group the PDFs into folders", "find the duplicates"). Not for files elsewhere on the
+Mac: the tools cannot reach them, by design.
 
 ## Scope
 Only the workspace folder that `get_platform_info` names. Nothing is ever deleted (there is
 no delete tool), and nothing existing is overwritten (`move_path` and `write_file` refuse).
 Credential files, `.git`, and excluded folders (`node_modules`, `.venv`, caches) are refused
-by the server; leave them where they are.
+by the server; leave them where they are. A folder the user names outside the workspace
+(Downloads, Desktop) is out of reach: say so, and offer that the user make it the workspace
+(`workspace` in the file `universal-ai-tools config path` names, then reconnect the server)
+or move the files in themselves. Never copy them in through Bash.
 
 ## Tools
-Universal AI Tools MCP server: `get_platform_info`, `list_files`, `search_files`,
-`read_file`, `create_directory`, `move_path`, `write_file`, `edit_file`.
+Universal AI Tools MCP server: `get_platform_info`, `list_files` (with its name_pattern, a
+glob such as `*.pdf`, and recursive, to find files by name), `search_files` (text inside
+files), `read_file` (text files), `read_document` (Word, Excel, PowerPoint),
+`create_directory`, `move_path`, `write_file`, `edit_file`, `verify_files` (checks files
+exist and hold the expected text). For a PDF's content, Claude
+Code's own Read tool reads PDF files; it changes nothing.
 
 ## Steps
 1. `get_platform_info` for the workspace path; `list_files` (recursive, with a sensible
    `max_entries`) to take an inventory: names, types, sizes, folders. Count the files.
-2. Categorize by type and, where names are unclear, by content (`read_file` on text files).
+   To find one kind of file, use `name_pattern` instead of listing everything.
+2. Categorize by type and, where names are unclear, by content: `read_file` for text,
+   `read_document` for .docx/.xlsx/.pptx, Read for a PDF's first pages. Say which files
+   were judged by name only.
 3. Duplicates: files with the same size and identical text are duplicates; same name and
    size but unreadable (binary) content are only "likely duplicates" - say so.
 4. Propose a plan: the new folder structure and a table of moves and renames (from -> to).
@@ -47,7 +58,7 @@ Universal AI Tools MCP server: `get_platform_info`, `list_files`, `search_files`
 
 ## Verify
 `list_files` after the moves: every planned item is at its destination, and the total file
-count equals the count before (nothing lost). Read the report back with `read_file`.
+count equals the count before (nothing lost). Check the report with `verify_files`.
 
 ## Done when
 The structure matches the approved plan, the counts match, and the report exists.

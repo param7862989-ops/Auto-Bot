@@ -564,7 +564,10 @@ async def test_every_mcp_call_goes_through_invoke(
 
     assert invoked == [
         ("get_platform_info", {}),
-        ("list_files", {"path": "docs", "recursive": False, "max_entries": 200}),
+        (
+            "list_files",
+            {"path": "docs", "recursive": False, "max_entries": 200, "name_pattern": None},
+        ),
         ("read_file", {"path": ".env"}),
         (
             "search_files",

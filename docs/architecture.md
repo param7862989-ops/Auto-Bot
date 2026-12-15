@@ -630,6 +630,56 @@ config by bundle identifier (`[input] allowed_processes`, `[input] launchable`, 
 - `Operation.MODIFY` follows the `CREATE` rules: repository metadata, sensitive directories,
   sensitive file names, and excluded directories are refused.
 
+### Reading documents and finding files (`documents.py`, `filesystem.py`)
+
+`read_document` (file mode only, so the environment mode's surface is unchanged) reads a
+`.docx`, `.xlsx`, or `.pptx` file through `Workspace.read_bytes`, so the boundary, link,
+hard-link, and credential-name rules are the ones `read_file` uses. The zip package is opened
+in memory with the standard library and never unpacked to disk; no macro or program runs.
+Untrusted packages are bounded: 25 MiB on disk, 5,000 parts, 32 MiB for any one part and
+128 MiB in all once unpacked (read with a bounded `read`, so a zip bomb stops there, whatever
+the headers claim). XML must be UTF-8 or ASCII (NUL bytes or another declared encoding are
+refused, so UTF-16 or UTF-7 cannot hide a DTD from the byte check), and any `<!DOCTYPE` or
+`<!ENTITY` is refused before parsing, so no entity can expand or reach outside. Relationship
+targets are names inside the package; one that climbs above its top is ignored. Older binary
+formats and PDF are refused with a pointer to what reads them (Claude Code's Read tool for
+PDF).
+
+`list_files` takes an optional `name_pattern`: a glob matched case-insensitively against each
+entry's own name (never a path: `/`, `\`, and NUL are refused). The walk is the same one, so
+links are still not followed and excluded directories are not entered; with a pattern it
+looks at no more than `max_list_examined` (50,000) entries and says so
+(`max_entries_examined`).
+
+### Creating documents and checking results (`document_writer.py`, `verification.py`)
+
+`create_document` (file mode, under `[filesystem] write`) writes a new `.docx`, `.xlsx`, or
+`.pptx` with the standard library (`zipfile` and XML text), so there is one way to make an
+Office file inside the boundary and no new dependency. No document library was installed on
+the development Mac, and an external converter would be a second, unconfined path. The input
+model refuses everything it can before the approval is asked: a content field that does not
+match the extension, characters XML cannot hold, a non-finite number, a reserved or repeated
+sheet name, too many cells, bullets nested too deep. All text is escaped; a cell is a string,
+number, or boolean, and never a formula, so text from an untrusted page cannot become a
+calculation in the user's spreadsheet. The approval shows the whole content (`render`), and
+the audit log records only the path, format, and size. The file goes through
+`Workspace.create_file`, so it never overwrites and the path rules are `write_file`'s. It is
+then read back through `Workspace.read_bytes` and parsed with `documents.extract_text`, the
+reader `read_document` uses: `verified` is true only if the bytes are those written, the
+section count matches, and every heading, sheet name, or slide title is found.
+
+`verify_files` (file mode, read-only) is the check Claude makes before calling a step done and
+before redoing one that may have run. For up to 20 files it reports each one separately:
+exists (or refused, which is not the same as missing), size, SHA-256, whether an Office file
+opens and its sections, and which expected texts are missing. It shares one read budget
+(100 MiB) across the call and refuses a response over the response limit.
+
+Workflows have no server-side planner, state, or journal. The `workflow-runner` skill tells
+Claude Code to plan, keep one task per step in its own task list (completed, failed, skipped),
+check each result, and check an effect with `verify_files` before repeating a consequential
+step. The server's part is to make a repeat safe even when that check is skipped: creating a
+file or a document never overwrites, and moves never overwrite.
+
 ### Command execution: disabled (`terminal.py`)
 
 General command execution on the Mac is disabled. A program started by the server runs
@@ -700,6 +750,12 @@ for apps, and the Accessibility API (HIServices) for focusing windows, hit-testi
 reading what typing produced. Nothing in `desktop/` is imported unless `[screen]` or `[input]`
 is enabled.
 
+- **Evidence, not intent.** Every input result has `done` (the input was sent) and
+  `verified`: `true` only when the tool read the result back from the app and it matched
+  (`type_text` reads the focused field; `set_element_value` reads the element's value,
+  line endings normalized), `null` when nothing could be read back (clicks, keys, scrolling,
+  unreadable fields). A read-back that differs is an error, never `false`, so no caller can
+  mistake it for success.
 - **Coordinates.** Window bounds (`CGWindowListCopyWindowInfo`), mouse events, and capture
   regions are all in global display points (origin at the top-left of the main display), so
   a point read from a screenshot maps back exactly whatever the Retina scale is.
@@ -935,8 +991,9 @@ never waited for. Every launch needs approval (`always_ask`).
 
 ### Claude Code plugin (`plugin/`)
 
-The plugin is Markdown and JSON only (a test refuses anything else): five skills
-(`plugin/skills/<name>/SKILL.md`), two agents (`plugin/agents/*.md`), `.mcp.json`, and
+The plugin is Markdown and JSON only (a test refuses anything else): six skills
+(`plugin/skills/<name>/SKILL.md`, including `workflow-runner` for multi-step requests), two
+agents (`plugin/agents/*.md`), `.mcp.json`, and
 `hooks/hooks.json`. Every skill has the same sections (when to use, scope, tools, steps,
 security, failures, verification, done when, report); none sets `allowed-tools`, so nothing
 is pre-approved, and every tool a skill names must exist in the registry (`test_plugin.py`).
@@ -1099,7 +1156,7 @@ injection). The model is treated as able to request anything its tools allow.
 
 There is no model-provider SDK and no network client: the package never calls a model API.
 The filesystem tools use only the standard library (`os`, `stat`, `re`, `fcntl`, and `ctypes`
-for `renameatx_np`). The approval alert uses `ctypes` into CoreFoundation, and the terminal
+for `renameatx_np`), as do the document reader and writer (`zipfile`, `xml.etree`). The approval alert uses `ctypes` into CoreFoundation, and the terminal
 uses `ctypes` into `libproc`, so neither needs PyObjC. Python 3.13 is required (installed on
 the development Mac with `uv`). The build backend is `hatchling`. The version is defined
 once, in `universal_ai_tools.__version__`.
@@ -1260,25 +1317,28 @@ a proof, and this section keeps the different kinds of evidence apart.
 
 | Environment | Filesystem | State |
 | ----------- | ---------- | ----- |
-| macOS 26.6, Apple Silicon, Python 3.13.18 | APFS (case-insensitive) | Run: 1,911 tests pass, 2 skipped (Docker engine not running; the case-sensitive-volume rename) |
+| macOS 26.6, Apple Silicon, Python 3.13.18 | APFS (case-insensitive) | Run 2026-12-15: 2,921 tests pass, 2 skipped (Docker engine not running; the case-sensitive-volume rename) |
 | macOS on Intel, older macOS versions | | Not run |
 | Case-sensitive APFS, HFS+, external or network volumes, iCloud placeholders | | Not tested |
 | GitHub Actions (`macos-latest`) | | Workflow updated, **not run yet** |
 | Linux, Windows | | Not supported (Windows support was removed on 2026-11-27) |
 
 **Mutation check** (`tests/mutation_check.py`, each mutant removes one safeguard and must make a
-test fail). Stage 1 (the core): 253 of 256 killed at first; the two real gaps it found were
+test fail). Latest full run (2026-12-15): 533 of 533 killed. Stage 1 (the core): 253 of 256 killed at first; the two real gaps it found were
 fixed (a test that passed by coincidence while a symlink was moved, and a test that killed the
 test runner instead of failing), and a redundant check in `launch.py` was removed. One mutant
-remains unresolved: "concurrent attacker reaches a walk that follows links". It removes
+depends on timing and may survive a run, though the latest killed it: "concurrent attacker
+reaches a walk that follows links". It removes
 `O_NOFOLLOW`, the identity check, and the real-path checks together, and on macOS the race test
-it relies on did not observe an escape in its time budget: the test stops about two seconds
+it relies on does not always observe an escape in its time budget: the test stops about two seconds
 after its deliberately widened control leaks, and the window between the remaining `lstat`
 check and the open is microseconds. The same weaknesses are caught deterministically by the
 killed mutants "directory walk follows symlinks and skips the identity check" and "directory
 link is not inspected". Desktop files (`desktop/tools.py`, `grants.py`, `launch.py`, `stop.py`,
 `banner.py`): 61 of 61 killed. The Accessibility client (`ax.py`) and the backend (`macos.py`)
-have no mutants: they need a real desktop and were checked live.
+have no mutants: they need a real desktop and were checked live. Documents and checks
+(`documents.py`, `document_writer.py`, `verification.py`, and the server's instruction to
+check): 37 of 37 killed (2026-12-10).
 
 **How each kind of claim is supported**
 
@@ -1307,6 +1367,8 @@ have no mutants: they need a real desktop and were checked live.
 | Banner and stop hotkey | **Live:** the banner shown at the top centre above other windows; a physical Control+Option+Esc stopped input and ended a grant (2026-11-29) |
 | `launch_app` trust rules | Tested with fake bundles (outside the trusted folders, unsigned, another identifier, a symlink) and live with TextEdit, Calculator, Terminal (refused), and Docker on the Desktop (refused) |
 | Sandbox | Tested with the suite; the live Docker test skipped because the Docker engine was not running |
+| Office files from `create_document` | Tested: valid packages that `read_document` reads back; macOS `textutil` reads the `.docx`; Quick Look thumbnails (`qlmanage`, no app opened) rendered all three formats once. **Not opened in Office or iWork apps** |
+| Multi-step workflows | **Simulated only** (`test_workflows.py`): a fixed script stands in for Claude Code, page text for WebFetch and Claude in Chrome, and a test-run subprocess for Claude Code's Bash. The tools run for real, through the MCP server, with a stand-in approval dialog. **Not run live** |
 
 **Races not tested:** mount or unmount during a call, a filesystem that changes underneath the
 server without normal rename semantics (network shares), and several attackers at once. A
