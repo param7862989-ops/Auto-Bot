@@ -227,6 +227,87 @@ async def test_calls_refused_before_they_start_are_recorded(
     assert invalid["tool"] == "read_file"
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("tool", "arguments", "error_class", "error"),
+    [
+        (
+            "write_file",
+            {"path": "new.txt", "content": {"text": SECRET}},
+            "invalid_arguments",
+            "invalid arguments for 'write_file': content (string_type)",
+        ),
+        (
+            "list_files",
+            {"max_entries": SECRET},
+            "invalid_arguments",
+            "invalid arguments for 'list_files': max_entries (int_parsing)",
+        ),
+        (
+            "write_file",
+            {"content": SECRET},
+            "invalid_arguments",
+            "invalid arguments for 'write_file': path (missing)",
+        ),
+        # The caller's own key names, inside an argument, are not recorded either.
+        (
+            "create_document",
+            {"path": "new.xlsx", "sheets": [{"name": "A", "rows": [["x"]], SECRET: 1}]},
+            "invalid_arguments",
+            "invalid arguments for 'create_document': sheets (extra_forbidden)",
+        ),
+        ("no_such_tool", {"content": SECRET}, "unknown_tool", "unknown tool: 'no_such_tool'"),
+    ],
+    ids=["wrong-type", "wrong-type-read", "missing-field", "nested-field", "unknown-tool"],
+)
+async def test_calls_the_sdk_rejects_are_recorded_and_do_nothing(
+    workspace: Path,
+    tmp_path: Path,
+    tool: str,
+    arguments: dict[str, Any],
+    error_class: str,
+    error: str,
+) -> None:
+    """The MCP SDK checks a call before the gate sees it; its refusals are recorded too."""
+    config = service(tmp_path / "state", workspace, {"filesystem": {"write": True}})
+    dialog = Dialog("yes")
+    before = sorted(workspace.rglob("*"))
+    async with Client(create_server(config, **dialog_server_kwargs(dialog))) as client:
+        rejected = await client.call_tool(tool, arguments)
+        valid = await client.call_tool("list_files", {})
+
+    assert rejected.is_error is True
+    assert valid.is_error is False
+    assert dialog.asked == []
+    assert sorted(workspace.rglob("*")) == before
+    assert config.audit_path is not None
+    refused, finished = read_records(config.audit_path)
+    assert (refused["event"], refused["status"]) == ("refused", "refused")
+    assert (refused["tool"], refused["error_class"], refused["error"]) == (tool, error_class, error)
+    assert {"session", "call", "request", "client"} <= refused.keys()
+    assert (finished["tool"], finished["status"]) == ("list_files", "succeeded")
+    assert SECRET not in config.audit_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.anyio
+async def test_a_call_that_ran_is_never_recorded_as_rejected(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A result the SDK cannot validate fails after the call ran: it is not a refusal."""
+    config = service(tmp_path / "state", workspace)
+
+    async def call(*_: object) -> object:
+        return {"entries": "not a list"}
+
+    monkeypatch.setattr(Gate, "call", call)
+    async with Client(create_server(config)) as client:
+        result = await client.call_tool("list_files", {})
+
+    assert result.is_error is True
+    assert config.audit_path is not None
+    assert not config.audit_path.exists()
+
+
 def test_credentials_in_command_arguments_are_redacted() -> None:
     args = [
         "--token=abc123",

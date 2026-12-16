@@ -131,7 +131,9 @@ logging, construct the server, or start serving. Tests enforce this.
   properties the schema does not declare. `invoke` then validates the already typed values
   strictly, which they always pass. This keeps the server's behaviour unchanged for clients
   that send stringified arguments. `tests/test_mcp_surface.py` records it, including both
-  of those leniencies. Only callers that use the registry directly get strict rejection.
+  of those leniencies, in environment mode. In file mode an undeclared top-level property is
+  not dropped: `_Server.call_tool` sends such a call to the gate, which refuses and records
+  it. Stringified values are still coerced in both modes.
 
 ### 2a. Tool registry (`tools.py`)
 
@@ -448,7 +450,7 @@ not occur by accident, and a usable form would have to carry the control charact
   limits bound the result, not the cost of scanning one huge directory.
 - **Search time limit.** The time limit is checked before each file, so one search can
   overrun it by the time it takes to scan a single file (at most 1 MiB).
-- **No audit log in environment mode.** File mode records every call (see
+- **No audit log in environment mode.** File mode records every tool call (see
   [The gate](#the-gate-gatepy)). Environment mode, kept for old registrations, is read-only
   (writes are refused because it has neither approval nor an audit log) and logs refusals to
   stderr only.
@@ -465,9 +467,9 @@ not occur by accident, and a usable form would have to carry the control charact
   a new `conftest.py`, or a new script. Only protected and excluded locations are refused.
   Review what an AI client creates before running it.
 - **MCP validation is lenient.** MCP calls are validated by the SDK, which coerces some values
-  and drops undeclared properties, as it always did; only direct registry callers get strict
-  rejection. A `write_file` call with an extra property such as `"mode": "overwrite"` succeeds
-  over MCP and the property has no effect: it still never overwrites.
+  in both modes. In environment mode it also drops undeclared properties, as it always did: a
+  `write_file` call with an extra property such as `"mode": "overwrite"` succeeds and the
+  property has no effect. File mode refuses such a call.
 - **Environment mode has no server-side approval.** In environment mode, calls are decided
   by the client, as before Milestone 6, and the startup switch is the only server-side
   control. File mode adds the gate: approval and an audit log for every consequential call.
@@ -502,7 +504,7 @@ The description shown for approval and the audit target both come from the tool'
 the read-only file tools too, for their audit target. It is given a model rebuilt from the
 canonical form, so the human sees exactly the arguments that will run.
 
-**Audit records.** In file mode every call is recorded, read-only ones included: `session`,
+**Audit records.** In file mode every tool call is recorded, read-only ones included: `session`,
 `call`, the client's `request` id, `client`, `protocol`, `tool`, `operation` (a fixed word per
 tool), `risk`, `target`, `arguments_sha256`, `permission` (`allowed` or `approval_required`)
 and `policy`, `approval` (decision and channel), `status`, and on failure `error` and
@@ -510,7 +512,13 @@ and `policy`, `approval` (decision and channel), `status`, and on failure `error
 `link_refused`, `hard_link_refused`, `invalid_path`, `too_large`, `not_approved`,
 `invalid_arguments`, `unknown_tool`, `refused_by_tool`, `filesystem_error`, `internal_error`).
 Calls refused before they could run, including an unknown tool or invalid arguments, are
-`refused` records. Targets never hold file contents, search patterns (only their length),
+`refused` records. The SDK rejects some of these before the gate sees them, so
+`_Server.call_tool` sends calls to an unknown tool or with an unknown argument to the gate and
+reports the SDK's own rejections (wrong types, missing fields) to `Gate.record_rejected`. That
+record names the tool's arguments at fault and the kind of error, never a value or a key inside
+one. Not recorded, because they never become a tool call: messages the SDK's protocol layer
+answers with a JSON-RPC error, such as one with no tool name, with arguments that are not an
+object, or sent before the session is initialised. Nothing runs for those. Targets never hold file contents, search patterns (only their length),
 typed text, or command output; command arguments that look like credentials are replaced by
 `<redacted>` (`terminal.redacted_arguments`, a name rule).
 

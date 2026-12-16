@@ -2,9 +2,9 @@
 
 Claude Desktop and Claude Code each run their own server process, and both append to the
 same file, so a lock file serialises writers. ``universal_ai_tools.gate`` writes a record for
-every call, read-only ones included: which process, session, call, and client request, which
-tool and kind of operation, the target, a digest of the arguments, the permission and
-approval decisions, what happened, and for a failure a fixed error class.
+every tool call, read-only and rejected ones included: which process, session, call, and
+client request, which tool and kind of operation, the target, a digest of the arguments, the
+permission and approval decisions, what happened, and for a failure a fixed error class.
 
 What is never recorded: file contents, search patterns (only their length), text typed
 through ``type_text``, screenshots, or command output. A record carries the target (a

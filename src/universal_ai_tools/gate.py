@@ -51,7 +51,8 @@ the session and call identifiers, the client's request id, the tool, its operati
 risk, the target (``ActionDescription.audit``: paths, never contents), the digest of the
 arguments, the permission decision, the approval decision and channel, the status, and an
 error class. Calls refused before they could run (unknown tool, invalid arguments, not
-approved, too large to show) are recorded as ``refused``.
+approved, too large to show) are recorded as ``refused``. So are calls the MCP SDK rejects
+before they reach ``Gate.call`` (``record_rejected``).
 """
 
 from __future__ import annotations
@@ -237,15 +238,7 @@ class Gate:
                 approved, or it cannot be audited.
             WorkspaceError: Raised by a filesystem handler for a refused or failed request.
         """
-        record: dict[str, object] = {
-            "session": self.session_id,
-            "call": secrets.token_hex(6),
-            "request": _request_id(ctx),
-            "client": _client_name(ctx),
-            "protocol": ctx.protocol_version if ctx is not None else None,
-            "client_elicitation": ctx is not None and client_supports_form_elicitation(ctx),
-            "tool": escape_line(name)[:64] if isinstance(name, str) else type(name).__name__,
-        }
+        record = self._new_record(name, ctx)
         try:
             spec = self._registry.get(name)
             record["operation"] = spec.operation
@@ -383,6 +376,42 @@ class Gate:
             finished["error"] = _safe_error(exc)
             finished["error_class"] = error_class(exc)
         return self._audit.try_record("finished", finished)
+
+    def record_rejected(
+        self, spec: ToolSpec[Any, Any], exc: ValidationError, ctx: Context | None
+    ) -> None:
+        """Record a call the MCP SDK rejected before ``call`` could see it. Nothing ran.
+
+        Only the tool's own argument names and pydantic's error types are recorded, never a
+        value, or a key the caller chose inside one.
+        """
+        problems = sorted(
+            {
+                f"{error['loc'][0] if error['loc'] else '(arguments)'} ({error['type']})"
+                for error in exc.errors(
+                    include_url=False, include_input=False, include_context=False
+                )
+            }
+        )
+        self._refused(
+            {
+                **self._new_record(spec.name, ctx),
+                "operation": spec.operation,
+                "risk": spec.risk.value,
+            },
+            ToolInputError(f"invalid arguments for '{spec.name}': {', '.join(problems)}"),
+        )
+
+    def _new_record(self, name: str, ctx: Context | None) -> dict[str, object]:
+        return {
+            "session": self.session_id,
+            "call": secrets.token_hex(6),
+            "request": _request_id(ctx),
+            "client": _client_name(ctx),
+            "protocol": ctx.protocol_version if ctx is not None else None,
+            "client_elicitation": ctx is not None and client_supports_form_elicitation(ctx),
+            "tool": escape_line(name)[:64] if isinstance(name, str) else type(name).__name__,
+        }
 
     def _refused(self, record: Mapping[str, object], exc: BaseException) -> None:
         self._audit.try_record(

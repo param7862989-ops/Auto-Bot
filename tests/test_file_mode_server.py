@@ -16,6 +16,7 @@ from mcp.types import ElicitRequestParams, ElicitResult, ImageContent, TextConte
 
 from service_support import PYTHON, Dialog, dialog_server_kwargs, service, write_config
 from test_desktop import FakeBackend, window
+from universal_ai_tools.audit import read_records
 from universal_ai_tools.desktop import tools as desktop_tools
 from universal_ai_tools.server import create_server
 from universal_ai_tools.settings import ENV_CONFIG, TerminalSettings
@@ -100,6 +101,65 @@ async def test_each_capability_adds_exactly_its_tools(
     server = create_server(service(tmp_path / "state", workspace, sections))
 
     assert await tool_names(server) == expected
+
+
+@pytest.mark.anyio
+async def test_every_tool_refuses_an_unknown_argument(
+    workspace: Path, tmp_path: Path, fake_desktop: FakeBackend
+) -> None:
+    """The MCP SDK would drop it silently; the caller must learn that it had no effect."""
+    config = service(
+        tmp_path / "state",
+        workspace,
+        {
+            "filesystem": {"write": True},
+            "screen": {"enabled": True},
+            "input": {
+                "enabled": True,
+                "grants": True,
+                "allowed_processes": ["com.apple.textedit"],
+                "launchable": ["com.apple.textedit"],
+            },
+        },
+    )
+    dialog = Dialog("yes")
+    async with Client(create_server(config, **dialog_server_kwargs(dialog))) as client:
+        names = [tool.name for tool in (await client.list_tools()).tools]
+        assert len(names) == 27
+        for name in names:
+            result = await client.call_tool(name, {"overwrite": "SECRET-VALUE"})
+            text = result.model_dump_json()
+            assert result.is_error is True, name
+            assert "overwrite: Extra inputs are not permitted" in text, name
+            assert "SECRET-VALUE" not in text
+
+    assert dialog.asked == []  # refused before anyone is asked
+    assert config.audit_path is not None
+    refused = [r for r in read_records(config.audit_path) if r["event"] == "refused"]
+    assert [r["tool"] for r in refused] == names
+    assert "SECRET-VALUE" not in config.audit_path.read_text()
+
+
+@pytest.mark.anyio
+async def test_an_otherwise_valid_call_with_an_unknown_argument_does_nothing(
+    workspace: Path, tmp_path: Path
+) -> None:
+    config = service(tmp_path / "state", workspace, {"filesystem": {"write": True}})
+    dialog = Dialog("yes")
+    async with Client(create_server(config, **dialog_server_kwargs(dialog))) as client:
+        call = {"path": "new.txt", "content": "x"}
+        refused = await client.call_tool("write_file", {**call, "mode": "overwrite"})
+        assert refused.is_error is True
+        assert not (workspace / "new.txt").exists()
+        assert dialog.asked == []
+
+        made = await client.call_tool("write_file", call)
+        # Values the SDK has always converted still work.
+        listed = await client.call_tool("list_files", {"recursive": "true", "max_entries": "2"})
+
+    assert made.is_error is False
+    assert (workspace / "new.txt").read_text() == "x"
+    assert listed.is_error is False
 
 
 @pytest.mark.anyio

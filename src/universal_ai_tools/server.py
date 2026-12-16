@@ -40,8 +40,9 @@ from contextlib import contextmanager
 from typing import Any
 
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.types import CallToolResult, ImageContent, InputRequiredResult, TextContent
+from pydantic import ValidationError
 
 from universal_ai_tools import APP_NAME, __version__
 from universal_ai_tools.approval import DisplayLimits, ShowDialog
@@ -149,6 +150,42 @@ def file_mode_instructions(service: ServiceConfig, registry: ToolRegistry) -> st
     return " ".join(parts)
 
 
+class _Server(MCPServer):
+    """The SDK's server, except that in file mode no call is dropped or rejected unrecorded.
+
+    The SDK drops unknown arguments, and rejects unknown tools and invalid arguments, before
+    a tool's function sees the call. Here a call to an unknown tool or with an unknown
+    argument goes to the gate as sent, which refuses and records it, and the SDK's other
+    rejections are recorded. ``strict`` is None in environment mode, which has no audit log
+    and keeps the SDK's behaviour (``tests/test_mcp_surface.py``).
+    """
+
+    def __init__(self, gate: Gate, strict: ToolRegistry | None, **options: Any) -> None:
+        super().__init__(**options)
+        self._gate = gate
+        self._strict = strict
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], context: Context[Any, Any] | None = None
+    ) -> CallToolResult | InputRequiredResult:
+        if self._strict is None:
+            return await super().call_tool(name, arguments, context)
+        spec = self._strict.get(name) if name in self._strict.names else None
+        if spec is None or not spec.input_model.model_fields.keys() >= arguments.keys():
+            with _tool_errors():
+                await self._gate.call(name, arguments, context)
+                # Not reached: every input model forbids extra fields (``ToolSpec``).
+                raise ToolCallError(f"unknown tool or arguments: '{name}'")
+        try:
+            return await super().call_tool(name, arguments, context)
+        except UnexpectedToolError:
+            raise  # A crash, perhaps after the call ran: the gate has recorded what it did.
+        except ToolError as exc:
+            if isinstance(exc.__cause__, ValidationError):
+                self._gate.record_rejected(spec, exc.__cause__, context)
+            raise
+
+
 def create_server(
     config: AppConfig | ServiceConfig,
     limits: FilesystemLimits = DEFAULT_LIMITS,
@@ -188,7 +225,9 @@ def create_server(
         dialog_available=dialog_available,
         dialog_limits=dialog_limits,
     )
-    server = MCPServer(
+    server = _Server(
+        gate,
+        registry if service.file_mode else None,
         name=APP_NAME,
         title="Universal AI Tools",
         version=__version__,

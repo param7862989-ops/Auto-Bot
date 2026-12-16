@@ -10,6 +10,7 @@ then be refused.
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -173,6 +174,29 @@ def test_a_missing_hotkey_refusal_is_recorded(
         desktop.press_keys(PressKeysInput(window_id=TEXTEDIT, keys=["enter"]))
     [refused] = records(state, "input_refused")
     assert refused["reason"] == "the stop hotkey is not active"
+
+
+def test_a_stop_during_another_stop_does_not_take_its_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same race as the next test, at its worst moment every time: a second stop runs
+    after the first has written its temporary file and before it has moved it into place."""
+    stop = EmergencyStop(tmp_path / STOP_FILE_NAME)
+    real_replace = os.replace
+    moved: list[Path] = []
+
+    def replace(source: Path, target: Path) -> None:
+        moved.append(source)
+        if len(moved) == 1:
+            stop.trigger("second")
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+    stop.trigger("first")
+
+    assert len(set(moved)) == 2
+    assert json.loads((tmp_path / STOP_FILE_NAME).read_text(encoding="utf-8"))["reason"] == "first"
+    assert list(tmp_path.glob(".*.tmp")) == []
 
 
 def test_repeated_stops_never_leave_a_half_written_file(tmp_path: Path) -> None:

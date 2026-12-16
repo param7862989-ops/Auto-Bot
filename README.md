@@ -382,7 +382,7 @@ the config file and these variables is an error.
 
 ## The audit log
 
-Every call in file mode, read-only ones included, is appended to
+Every tool call in file mode, read-only and rejected ones included, is appended to
 `~/.universal-ai-tools/audit.jsonl`, one JSON object per line, by both clients' server
 processes. A record holds:
 
@@ -400,8 +400,11 @@ processes. A record holds:
 | `error`, `error_class` | A short safe message, and a fixed class: `not_found`, `policy_refused`, `protected_path`, `outside_workspace`, `link_refused`, `hard_link_refused`, `invalid_path`, `too_large`, `not_approved`, `invalid_arguments`, `unknown_tool`, ... |
 
 A consequential action is recorded durably *before* it runs; if that record cannot be written,
-the action is refused. Calls refused before they could run (unknown tool, invalid arguments,
-not approved) are recorded as `refused`. File contents, search patterns, typed text,
+the action is refused. Calls refused before they could run (unknown tool, invalid, missing or
+unknown arguments, not approved) are recorded as `refused`, with the names of the arguments at
+fault but never their values. Only messages that are not a tool call are not recorded: the MCP
+library answers one with no tool name, with arguments that are not an object, or sent before
+the session is set up with a protocol error, and nothing runs. File contents, search patterns, typed text,
 screenshots, and command output are never recorded, and command arguments that look like
 credentials (`--token=...`, `--password <value>`, `API_KEY=...`, the password in
 `https://user:pass@host`) are replaced by `<redacted>`; that rule goes by name, so a secret
