@@ -299,6 +299,31 @@ def _cg_rect(region: Rect) -> Any:
     return Quartz.CGRectMake(region.left, region.top, region.width, region.height)
 
 
+def _drawn(image: Any, width: int, height: int) -> Bitmap:
+    """The image's pixels, scaled to ``width`` x ``height``."""
+    space = Quartz.CGColorSpaceCreateDeviceRGB()
+    context = Quartz.CGBitmapContextCreate(
+        None,
+        width,
+        height,
+        8,
+        width * 4,
+        space,
+        Quartz.kCGImageAlphaPremultipliedFirst | Quartz.kCGBitmapByteOrder32Little,
+    )
+    if context is None:
+        raise OSError("cannot allocate the screenshot")
+    Quartz.CGContextSetInterpolationQuality(context, Quartz.kCGInterpolationHigh)
+    Quartz.CGContextDrawImage(context, Quartz.CGRectMake(0, 0, width, height), image)
+    drawn = Quartz.CGBitmapContextCreateImage(context)
+    data = Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(drawn))
+    pixels = bytes(data)
+    if len(pixels) != width * height * 4:
+        raise OSError("the screenshot has an unexpected size")
+    # Memory order is blue, green, red, alpha (32-bit little-endian, alpha first).
+    return Bitmap(width, height, pixels)
+
+
 class MacBackend:
     def __init__(self) -> None:
         self._tree = AXTree()
@@ -476,6 +501,19 @@ class MacBackend:
     # Screenshots.
 
     def capture(self, region: Rect, width: int, height: int) -> Bitmap:
+        return _drawn(self._image(region), width, height)
+
+    def capture_native(self, region: Rect, max_width: int) -> Bitmap:
+        # The image has the display's own pixels, so its size, not a scale looked up
+        # elsewhere, says how many there are.
+        image = self._image(region)
+        width, height = Quartz.CGImageGetWidth(image), Quartz.CGImageGetHeight(image)
+        if not width or not height:
+            raise OSError("the screenshot has no size")
+        scale = max(1.0, width / max_width)
+        return _drawn(image, round(width / scale), max(1, round(height / scale)))
+
+    def _image(self, region: Rect) -> Any:
         _require(SCREEN_RECORDING)
         image = Quartz.CGWindowListCreateImage(
             _cg_rect(region),
@@ -485,27 +523,7 @@ class MacBackend:
         )
         if image is None:
             raise OSError("the screen could not be read (is the session locked?)")
-        space = Quartz.CGColorSpaceCreateDeviceRGB()
-        context = Quartz.CGBitmapContextCreate(
-            None,
-            width,
-            height,
-            8,
-            width * 4,
-            space,
-            Quartz.kCGImageAlphaPremultipliedFirst | Quartz.kCGBitmapByteOrder32Little,
-        )
-        if context is None:
-            raise OSError("cannot allocate the screenshot")
-        Quartz.CGContextSetInterpolationQuality(context, Quartz.kCGInterpolationHigh)
-        Quartz.CGContextDrawImage(context, Quartz.CGRectMake(0, 0, width, height), image)
-        drawn = Quartz.CGBitmapContextCreateImage(context)
-        data = Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(drawn))
-        pixels = bytes(data)
-        if len(pixels) != width * height * 4:
-            raise OSError("the screenshot has an unexpected size")
-        # Memory order is blue, green, red, alpha (32-bit little-endian, alpha first).
-        return Bitmap(width, height, pixels)
+        return image
 
     # Input.
 

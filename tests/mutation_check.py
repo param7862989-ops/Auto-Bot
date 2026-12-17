@@ -1667,6 +1667,13 @@ MUTANTS: list[Mutant] = [
         "",
         ("tests/test_save_screenshot.py",),
     ),
+    Mutant(
+        "screenshots: saved at one pixel per point on a Retina display",
+        DESKTOP,
+        "self._backend.capture_native(region, MAX_SAVED_WIDTH)",
+        "self._backend.capture(region, region.width, region.height)",
+        ("tests/test_save_screenshot.py",),
+    ),
     # Step 3: launching, reading, waiting.
     Mutant(
         "launch: unlisted programs are launched",

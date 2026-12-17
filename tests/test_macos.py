@@ -14,6 +14,7 @@ import os
 import threading
 import unicodedata
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -21,6 +22,7 @@ from universal_ai_tools.approval import (
     DialogHandle,
     answer_from_response,
 )
+from universal_ai_tools.desktop.backend import Rect
 from universal_ai_tools.trusted import normalize
 
 # The approval alert.
@@ -267,7 +269,6 @@ def test_in_full_screen_the_focused_window_wins_over_toolbar_strips(
     """Live: full-screen Chrome stacks untitled toolbar windows above the page window, and
     keys go to the page window, which Accessibility names as focused."""
     from universal_ai_tools.desktop import macos
-    from universal_ai_tools.desktop.backend import Rect
 
     def item(number: int, top: int, bottom: int, name: str = "") -> dict[str, object]:
         return {
@@ -301,3 +302,109 @@ def test_in_full_screen_the_focused_window_wins_over_toolbar_strips(
         lambda pid: (Rect(0, 121, 1470, 956), "Drafts - Gmail - Google Chrome"),
     )
     assert macos.MacBackend().foreground_window() == 1999
+
+
+# Screenshots: macOS returns the display's own pixels, 2 per point on a Retina display.
+
+CORNERS = [
+    bytes([0, 0, 255, 255]),
+    bytes([0, 255, 0, 255]),
+    bytes([255, 0, 0, 255]),
+    bytes([255, 255, 255, 255]),
+]
+"""Red, green, blue, and white, as blue-green-red-alpha: top left, top right, bottom left,
+bottom right."""
+
+
+def quarters(width: int, height: int) -> bytes:
+    """An image with one color in each quarter, so a shift, flip, or wrong crop shows."""
+    left, right = width // 2, width - width // 2
+    top, bottom = height // 2, height - height // 2
+    upper = (CORNERS[0] * left + CORNERS[1] * right) * top
+    return upper + (CORNERS[2] * left + CORNERS[3] * right) * bottom
+
+
+def show(monkeypatch: pytest.MonkeyPatch, width: int, height: int) -> list[Any]:
+    """Make macOS return a ``width`` x ``height`` image; gives the regions it is asked for."""
+    import Quartz
+
+    from universal_ai_tools.desktop import macos
+
+    image = Quartz.CGImageCreate(
+        width,
+        height,
+        8,
+        32,
+        width * 4,
+        Quartz.CGColorSpaceCreateDeviceRGB(),
+        Quartz.kCGImageAlphaPremultipliedFirst | Quartz.kCGBitmapByteOrder32Little,
+        Quartz.CGDataProviderCreateWithCFData(quarters(width, height)),
+        None,
+        False,
+        Quartz.kCGRenderingIntentDefault,
+    )
+    asked: list[Any] = []
+
+    def create(region: Any, *_: Any) -> Any:
+        asked.append(region)
+        return image
+
+    monkeypatch.setattr(macos, "screen_recording_allowed", lambda: True)
+    monkeypatch.setattr(Quartz, "CGWindowListCreateImage", create)
+    return asked
+
+
+@pytest.mark.parametrize("size", [(732, 858), (1464, 1716), (1098, 1287)])
+def test_a_native_capture_keeps_every_pixel_macos_returns(
+    monkeypatch: pytest.MonkeyPatch, size: tuple[int, int]
+) -> None:
+    import Quartz
+
+    from universal_ai_tools.desktop import macos
+
+    asked = show(monkeypatch, *size)
+
+    bitmap = macos.MacBackend().capture_native(Rect(0, 33, 732, 891), 3840)
+
+    assert (bitmap.width, bitmap.height) == size
+    assert bitmap.bgra == quarters(*size)
+    assert asked == [Quartz.CGRectMake(0, 33, 732, 858)]  # in points, whatever the scale
+
+
+def test_a_native_capture_is_scaled_down_only_past_the_widest_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from universal_ai_tools.desktop import macos
+
+    show(monkeypatch, 400, 200)
+
+    bitmap = macos.MacBackend().capture_native(Rect(0, 0, 200, 100), 100)
+
+    assert (bitmap.width, bitmap.height) == (100, 50)
+    ends = [bitmap.bgra[i * 4 : i * 4 + 4] for i in (0, 99, 49 * 100, 49 * 100 + 99)]
+    assert ends == CORNERS
+
+
+def test_a_sized_capture_is_the_size_asked_for_on_any_display(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from universal_ai_tools.desktop import macos
+
+    show(monkeypatch, 1464, 1716)
+
+    bitmap = macos.MacBackend().capture(Rect(0, 33, 732, 891), 732, 858)
+
+    assert (bitmap.width, bitmap.height, len(bitmap.bgra)) == (732, 858, 732 * 858 * 4)
+
+
+def test_a_native_capture_without_a_size_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The size is read from the image, never guessed from the region."""
+    import Quartz
+
+    from universal_ai_tools.desktop import macos
+
+    show(monkeypatch, 4, 4)
+    monkeypatch.setattr(Quartz, "CGImageGetWidth", lambda image: 0)
+
+    with pytest.raises(OSError, match="the screenshot has no size"):
+        macos.MacBackend().capture_native(Rect(0, 0, 2, 2), 3840)

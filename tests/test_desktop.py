@@ -131,6 +131,16 @@ class FakeBackend:
     def capture(self, region: Rect, width: int, height: int) -> Bitmap:
         return Bitmap(width, height, bytes([10, 20, 30, 255]) * (width * height))
 
+    pixel_scale: float = 1.0
+    """The display's pixels per point: 2 on a Retina display."""
+    captured_natively: list[tuple[Rect, int]] = field(default_factory=list)
+
+    def capture_native(self, region: Rect, max_width: int) -> Bitmap:
+        self.captured_natively.append((region, max_width))
+        width = round(region.width * self.pixel_scale)
+        height = round(region.height * self.pixel_scale)
+        return self.capture(region, width, height)
+
     def focus(self, window_id: int) -> bool:
         if self.focusable:
             self.foreground = window_id
@@ -516,6 +526,8 @@ def test_input_without_screen_has_no_click(backend: FakeBackend, tmp_path: Path)
 @pytest.mark.skipif(sys.platform != "darwin", reason="the real backend is macOS only")
 def test_the_real_backend_reads_this_mac() -> None:
     """Read-only facts from the real macOS backend; nothing is clicked or typed."""
+    import Quartz
+
     from universal_ai_tools.desktop.macos import MacBackend, screen_recording_allowed
 
     real = MacBackend()
@@ -533,4 +545,9 @@ def test_the_real_backend_reads_this_mac() -> None:
         pytest.skip("Screen Recording is not allowed for this app; the rest needs it")
     bitmap = real.capture(primary, 16, 10)
     assert len(bitmap.bgra) == 16 * 10 * 4
+    corner = Rect(primary.left, primary.top, primary.left + 16, primary.top + 10)
+    native = real.capture_native(corner, 3840)
+    mode = Quartz.CGDisplayCopyDisplayMode(Quartz.CGMainDisplayID())
+    scale = Quartz.CGDisplayModeGetPixelWidth(mode) / Quartz.CGDisplayModeGetWidth(mode)
+    assert (native.width, native.height) == (round(16 * scale), round(10 * scale))
     assert all(window.class_name == "normal" for window in real.list_windows())

@@ -924,14 +924,12 @@ class Desktop:
         if self._workspace is None:
             raise ToolCallError("screenshots can be saved only in file mode, into the workspace")
         region, title = self._region(arguments.window_id)
-        scale = max(1.0, region.width / MAX_SAVED_WIDTH)
-        width = max(1, round(region.width / scale))
-        height = max(1, round(region.height / scale))
         try:
-            bitmap = self._backend.capture(region, width, height)
+            bitmap = self._backend.capture_native(region, MAX_SAVED_WIDTH)
         except OSError as exc:
             raise ToolCallError(f"the screen could not be captured: {exc}") from None
-        png = encode_png(bgra_to_rgb(bitmap.bgra, bitmap.width, bitmap.height), width, height)
+        width, height = bitmap.width, bitmap.height
+        png = encode_png(bgra_to_rgb(bitmap.bgra, width, height), width, height)
         saved = self._workspace.create_file(arguments.path, png)
         return SaveScreenshotResult(
             path=saved,

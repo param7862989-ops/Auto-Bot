@@ -110,11 +110,16 @@ class DesktopBackend(Protocol):
         ...
 
     def screen_rect(self) -> Rect:
-        """The virtual screen: all monitors, in physical pixels."""
+        """The virtual screen: all monitors, in points (a Retina display has 2 pixels per
+        point). Every region, window, and mouse position uses the same points."""
         ...
 
     def capture(self, region: Rect, width: int, height: int) -> Bitmap:
         """The screen region, scaled to ``width`` x ``height``."""
+        ...
+
+    def capture_native(self, region: Rect, max_width: int) -> Bitmap:
+        """The screen region in the display's own pixels, scaled down only past ``max_width``."""
         ...
 
     def focus(self, window_id: int) -> bool:

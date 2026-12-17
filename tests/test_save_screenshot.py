@@ -12,7 +12,13 @@ from mcp import Client
 from service_support import Dialog, dialog_server_kwargs, service
 from test_desktop import FakeBackend, window
 from universal_ai_tools.desktop import tools as desktop_tools
-from universal_ai_tools.desktop.tools import Desktop, SaveScreenshotInput, specs
+from universal_ai_tools.desktop.backend import Bitmap, Rect
+from universal_ai_tools.desktop.tools import (
+    MAX_SAVED_WIDTH,
+    Desktop,
+    SaveScreenshotInput,
+    specs,
+)
 from universal_ai_tools.server import create_server
 from universal_ai_tools.tools import ToolCallError, ToolInputError
 from universal_ai_tools.workspace import Workspace, WorkspaceError
@@ -60,6 +66,56 @@ def test_one_window_is_saved(desktop: Desktop, workspace: Path) -> None:
     result = desktop.save_screenshot(SaveScreenshotInput(path="shots/notepad.png", window_id=1))
     assert png_size((workspace / "shots" / "notepad.png").read_bytes()) == (800, 600)
     assert result.window_title == "com.apple.textedit window"
+
+
+@pytest.mark.parametrize(
+    ("pixel_scale", "size"),
+    [(1.0, (732, 858)), (2.0, (1464, 1716)), (1.5, (1098, 1287))],
+    ids=["standard", "retina", "non-integer"],
+)
+def test_a_window_is_saved_at_the_displays_own_resolution(
+    desktop: Desktop,
+    backend: FakeBackend,
+    workspace: Path,
+    pixel_scale: float,
+    size: tuple[int, int],
+) -> None:
+    """Live: on a Retina display (2 pixels per point) this window was saved as 732 x 858."""
+    backend.pixel_scale = pixel_scale
+    backend.windows[1] = window(1, "com.apple.textedit", rect=Rect(-1, 33, 732, 891))
+
+    result = desktop.save_screenshot(SaveScreenshotInput(path="shots/one.png", window_id=1))
+
+    assert png_size((workspace / "shots" / "one.png").read_bytes()) == size
+    assert (result.width, result.height) == size
+    # Only the window, cut at the screen's edge, and in points like every other region.
+    assert backend.captured_natively == [(Rect(0, 33, 732, 891), MAX_SAVED_WIDTH)]
+
+
+def test_looking_at_a_retina_screen_still_maps_pixels_to_points(
+    desktop: Desktop, backend: FakeBackend
+) -> None:
+    """Clicks use ``capture_screen``'s pixels, so its size must not follow the display's."""
+    backend.pixel_scale = 2.0
+    backend.windows[1] = window(1, "com.apple.textedit", rect=Rect(100, 33, 832, 891))
+
+    captured = desktop.capture(1)
+
+    assert (captured.width, captured.height, captured.scale) == (732, 858, 1.0)
+    assert desktop.capture_for(captured.capture_id).to_screen(68, 50) == (168, 83)
+    assert backend.captured_natively == []
+
+
+def test_nothing_is_saved_when_the_screen_cannot_be_read(
+    desktop: Desktop, backend: FakeBackend, workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unreadable(region: Rect, max_width: int) -> Bitmap:
+        raise OSError("the screenshot has no size")
+
+    monkeypatch.setattr(backend, "capture_native", unreadable)
+    with pytest.raises(ToolCallError, match="could not be captured: the screenshot has no size"):
+        desktop.save_screenshot(SaveScreenshotInput(path="shots/one.png", window_id=1))
+    assert list((workspace / "shots").iterdir()) == []
 
 
 def test_an_existing_file_is_never_replaced(desktop: Desktop, workspace: Path) -> None:

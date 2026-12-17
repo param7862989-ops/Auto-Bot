@@ -528,7 +528,8 @@ there.
 
 `capture_screen` shows Claude the screen and never saves anything. `save_screenshot` is the
 separate tool for when a picture is needed in a document or report: it writes a
-full-resolution PNG of the screen or of one window's area to a **new** file in the workspace
+full-resolution PNG (the display's own pixels, 2 per point on a Retina display, and at most
+3840 wide) of the screen or of one window's area to a **new** file in the workspace
 (`shots/step-1.png`; the folder must exist), and never replaces an existing file. The path
 goes through every file rule of the workspace (no `..`, no links, no repository metadata, no
 protected locations). It has its own approval, once per session by default, separate from
