@@ -26,8 +26,9 @@ This package never calls a model API, has no provider SDK dependency, and reads 
 credentials. The earlier built-in API agent (`run_task`) was removed from the product and
 archived unchanged in [legacy/api-agent](legacy/api-agent/README.md).
 
-> **Status: Milestone 7 (macOS).** The project now supports macOS only; the Windows version is
-> in Git history. See
+> **Status: Milestone 7 (macOS), pre-release (0.1.0).** The project now supports macOS only;
+> the Windows version is in Git history. It is used and tested with **Claude Code**; Claude
+> Desktop can be registered but has **not been tested**. See
 > [What is implemented and tested](#what-is-implemented-and-tested) for the exact state of
 > each capability, and [Not implemented yet](#not-implemented-yet).
 
@@ -49,8 +50,13 @@ changes something needs **your approval**.
 | `[input] launchable` | `launch_app`: opens a listed app (by bundle identifier) with no documents | input | every call, always |
 | `[input] grants` | `request_input_grant`: one approval covers input to named apps for a few minutes | input | every call (the request itself) |
 
-There is no delete tool, and no way to run commands on the Mac itself, a shell, or Python
-(commands run only in the Docker sandbox).
+With everything but the sandbox on, that is 27 tools; `run_in_sandbox` is the 28th. There is no
+delete tool, and no way to run commands on the Mac itself, a shell, or Python (commands run
+only in the Docker sandbox).
+
+**Websites.** This server has no browser tools. Claude Code reads public pages with its own
+WebFetch, and can drive Chrome through the separate Claude in Chrome extension (see the
+`browser-operator` skill). Browser control has **not been tested** with this project.
 
 ## Setup (once, for both clients)
 
@@ -80,6 +86,9 @@ universal-ai-tools setup --workspace ~/UniversalAITools-Scratch --create-workspa
 # 4. Check everything, including a live MCP connection
 universal-ai-tools doctor
 ```
+
+Both installs take the newest dependency versions that `pyproject.toml` allows; `uv.lock` is not
+used, so two installs on different days can differ.
 
 Start with a **scratch workspace**: a new, empty folder that holds only files you are happy for
 Claude to read and change. `--create-workspace` creates it; it is checked first (not the disk
@@ -191,7 +200,11 @@ shows exactly what will happen: the path and new content, the full command line 
 program path, working directory, and time limit, the window and the text to type, and so on.
 Only an explicit approval lets the call run. Deny, dismiss, cancel, an unclear answer, no
 answer within `[approval] timeout_seconds` (120 by default), and no way to ask all mean the
-call does not run, and Claude is told why.
+call does not run, and Claude is told why. Claude Code's dialog can stay open longer than that:
+an answer given too late is refused, even a yes, and Claude has to ask again.
+
+A file change is checked against the path rules **after** you approve it, so you may be asked
+about a path (outside the workspace, say) that is then refused. Nothing is changed in that case.
 
 **The prompt is complete and exact.** Nothing in it is ever shortened: every path, the whole
 file content, both texts of an edit, every command argument, and all text to be typed are
@@ -395,7 +408,7 @@ processes. A record holds:
 | `target` | What it touched: the path (and for a search the pattern's *length*, never the pattern), the program, arguments and working directory, the window |
 | `arguments_sha256` | Digest of the canonical arguments: the call that was approved is the call that ran |
 | `permission`, `policy` | `allowed` (read-only) or `approval_required`, and `every_call` / `once_per_session` |
-| `approval` | Decision (`approved`, `denied`, `cancelled`, `timed_out`, `invalid`, `unavailable`, `too_large`) and channel |
+| `approval` | Decision (`approved`, `denied`, `cancelled`, `timed_out`, `invalid`, `unavailable`, `too_large`) and channel. With Claude Code's dialog an answer after the time limit is a `refused` record with no decision, and a question that is never answered leaves only its `approval_requested` record |
 | `event`, `status` | `started`/`running`, `finished`/`succeeded`, `failed`, `cancelled`, `refused`, `approval_requested`/`waiting` |
 | `error`, `error_class` | A short safe message, and a fixed class: `not_found`, `policy_refused`, `protected_path`, `outside_workspace`, `link_refused`, `hard_link_refused`, `invalid_path`, `too_large`, `not_approved`, `invalid_arguments`, `unknown_tool`, ... |
 
@@ -607,8 +620,8 @@ characters, so a press in the middle of typing ends it there. The mouse is not w
 touching or moving it never stops anything. Because the hotkey is the only stop, **input is
 refused unless it is working**: the helper that registers it must report that it holds it
 (Carbon's `RegisterEventHotKey`, which tells the helper about that one combination only and
-needs no permission). Only one process can hold it, so with two Claude sessions open, input
-works in the one whose helper holds it. The stop is the file `input-stopped` in
+needs no permission). With two Claude sessions open, each one's helper registers it and gets the
+press, and one press stops input in both. The stop is the file `input-stopped` in
 `~/.universal-ai-tools`, which no Universal AI Tools tool and no Claude Code file tool may
 delete; a command that mentions it is always asked. There is no keyboard hook: nothing
 watches your keys.
@@ -925,6 +938,20 @@ version and the workspace folder. In Claude Code, `/mcp`
 lists the server and its tools. Claude Desktop shows connected servers under Settings ▸
 Developer; its MCP logs are in `~/Library/Logs/Claude`.
 
+### Troubleshooting
+
+| What you see | Why, and what to do |
+| --- | --- |
+| A change to the code or an update has no effect | The clients run the copy in `~/.universal-ai-tools/runtime`. Run `universal-ai-tools install`, then `/mcp` in Claude Code and reconnect. The version stays 0.1.0, so use `doctor` to compare the copies |
+| `list_windows` does not show an app | Only windows on the current macOS Space are visible. An app in full screen hides the others: leave full screen |
+| "this approval is no longer pending" | The answer came after `[approval] timeout_seconds`. Nothing ran; ask Claude to try again |
+| "input is stopped" | The emergency stop was used. Run `universal-ai-tools input resume` in your own terminal |
+| "the emergency stop hotkey ... is not active" | Its helper did not start, or another app holds Control+Option+Esc. Reconnect the server |
+| "no app with the identifier ... is installed" | `launch_app` opens only an installed app listed in `[input] launchable` |
+| A permission is missing | Grant it in System Settings to the app that runs Claude, then quit and reopen that app |
+| The last digits of a long number changed in a spreadsheet | Claude Code rounds whole numbers of more than about 15 digits before they reach the server. Ask for them as text |
+| `doctor` fails on the guard | The hook is missing or was changed. If you changed it on purpose (for example, to leave Bash out), do not run `setup`: it would put the full guard back |
+
 ## Launching the server by hand
 
 The clients start it; you normally never do. It speaks MCP over stdio, stdout carries only
@@ -950,7 +977,7 @@ python -m mypy                    # strict type check of src/ and tests/
 CI ([.github/workflows/tests.yml](.github/workflows/tests.yml)) runs the same commands except
 the mutation check on a macOS runner with Python 3.13 and
 `UNIVERSAL_AI_TOOLS_STRICT_SECURITY_TESTS=1`, which turns a security test that could not run
-into a failure. The workflow has not run since the move to macOS.
+into a failure.
 
 No test sends real mouse or keyboard input, shows a real dialog, or opens a window: the input
 tools are tested against a fake desktop, approvals with a stand-in dialog and the MCP SDK
@@ -995,10 +1022,10 @@ docs/              architecture and threat model
 
 ## What is implemented and tested
 
-On macOS 26.6, Apple Silicon, APFS: **2921 tests pass** (2 skipped: Docker not running, and a
-case-sensitive-volume test); lint and strict type checks are
-clean; in the latest full mutation check (each safeguard removed in turn, 2026-12-15) the
-tests killed **533 of 533** mutants. One of them depends on the timing of a race, so another
+On macOS 26.6, Apple Silicon, APFS (2026-12-17): **2942 tests pass** (2 skipped: the Docker
+image is not there, and a case-sensitive-volume test); lint and strict type checks are
+clean; in the latest full mutation check (each safeguard removed in turn, 2026-12-17) the
+tests killed **538 of 538** mutants. One of them depends on the timing of a race, so another
 run may miss it (see [docs/architecture.md](docs/architecture.md)).
 "Live" below means run on a real Mac, on the real screen.
 
@@ -1006,24 +1033,25 @@ run may miss it (see [docs/architecture.md](docs/architecture.md)).
 | --- | --- | --- |
 | Read, list, search files | Implemented, tested | Security suite on APFS: policy, symlinks, hard links, case-insensitive names, real path read back (and refused when it cannot be), concurrent attacks with atomic swaps |
 | `write_file`, `edit_file`, `create_directory`, `move_path` | Implemented, tested | `test_file_actions.py`, approval and audit over MCP and real stdio; moves never overwrite (`RENAME_EXCL`), a rename that only changes case works |
-| `create_document` (Word, Excel, PowerPoint) | Implemented, tested | `test_document_writer.py`: every part typed and every relationship resolved, round trips through `read_document`, no formula ever written, refusals before approval; macOS `textutil` reads the `.docx`. Checked once by hand with Quick Look thumbnails (`qlmanage`). **Not yet opened in Word, Excel, PowerPoint, Pages, Numbers, or Keynote** |
+| `create_document` (Word, Excel, PowerPoint) | Implemented, tested | `test_document_writer.py`: every part typed and every relationship resolved, round trips through `read_document`, no formula ever written, refusals before approval; macOS `textutil` reads the `.docx`. **Live 2026-12-17**: all three formats created from Claude Code, read back, and shown by Quick Look; the `.docx` opened in TextEdit, which shows headings as plain text and numbered lists as bullets. **Not yet opened in Word, Excel, PowerPoint, Pages, Numbers, or Keynote**, so how Excel shows text such as `_x0041_` is unconfirmed |
 | `verify_files` | Implemented, tested | `test_verify_files.py`: missing, refused, linked, damaged, and binary files each reported, never as passed |
-| Multi-step workflows (`workflow-runner`) | Tested with **simulated** steps | `test_workflows.py`: research to report, documents to spreadsheet, websites to document, fix and test a project, a resumed run, a denied approval, a retried recoverable failure; web pages, the browser, and Claude Code's Bash are stand-ins. **Not yet run live in Claude Code** |
-| Approval: client dialog (elicitation) | Implemented, tested | Both MCP generations with the SDK client; live: Claude Code (2.1.319, 2.1.332) headless cancels it, and the write is refused |
+| Multi-step workflows (`workflow-runner`) | Simulated steps in the suite; four run live | `test_workflows.py`: research to report, documents to spreadsheet, websites to document, fix and test a project, a resumed run, a denied approval, a retried recoverable failure; web pages, the browser, and Claude Code's Bash are stand-ins. **Live 2026-12-17** in Claude Code, following the skills' steps without the plugin installed: web research to a `.docx`, a web page to an `.xlsx` (WebFetch, **not a browser**), file changes with two failures recovered, and a TextEdit task |
+| Approval: client dialog (elicitation) | Implemented, tested | Both MCP generations with the SDK client; live: Claude Code (2.1.319, 2.1.332) headless cancels it, and the write is refused. **Live 2026-12-17**, interactive: approved calls ran, and a yes given after the time limit was refused. Pressing Deny there has not been observed |
 | Approval: Mac dialog | Implemented, tested | **Live 2026-11-29**: each button pressed by its label through Accessibility: Don't Allow is read as no, Allow as yes; a person's click on Allow read as yes; the alert withdrawn on time-out counts as no |
 | Approval prompt shows the complete, exact request | Implemented, tested | `test_approval_integrity.py`. Not verified: that real clients display 200-line prompts in full |
 | No changes to the server's own code | Implemented, tested | `test_self_modification.py`: every file tool, every spelling (case, Unicode normalization, separators, symlinks, hard links) |
 | Audit log | Implemented, tested | `test_audit_completeness.py`; unauditable calls refused |
 | `run_command` | **Disabled for safety** | Cannot be enabled or registered. The kept module is ported and tested (descendants killed, `#!` shells refused) |
 | `capture_screen`, `list_windows` | Implemented, tested | Fake desktop; **live**: real windows listed with bundle identifiers, a Retina screenshot in true colour |
-| `click`, `scroll`, `type_text`, `press_keys`, `focus_window` | Implemented, tested | All safeguards against a fake desktop. **Live in TextEdit**: Cmd+N, 86 characters typed and read back exactly, a click from a screenshot then typing, input to Codex refused; 1,900 characters typed and read back. With automatic capitalization on (the macOS default), a lowercase word at the start of a sentence is capitalized by the app: `type_text` then reports a failure that names the cause, never success. `scroll` not yet used live |
-| `inspect_window`, `invoke_element`, `set_element_value`, `read_text` | Implemented, tested | Fake desktop for every refusal. **Live in TextEdit**: 39 controls by name (bold, italic, ...), the text read, replaced, and read again. `invoke_element`, `read_table`, `wait_for` not yet used live |
+| `save_screenshot` | Implemented, tested | **Live 2026-12-17**: a 734 x 858 point window saved as a 1468 x 1716 PNG, and the image checked |
+| `click`, `scroll`, `type_text`, `press_keys`, `focus_window` | Implemented, tested | All safeguards against a fake desktop. **Live in TextEdit**: Cmd+N, 86 characters typed and read back exactly, a click from a screenshot then typing, input to Codex refused; 1,900 characters typed and read back. With automatic capitalization on (the macOS default), a lowercase word at the start of a sentence is capitalized by the app: `type_text` then reports a failure that names the cause, never success. **Live 2026-12-17**: `focus_window`, and `scroll` up and down (not left or right; one scroll moved further than expected, cause unknown) |
+| `inspect_window`, `invoke_element`, `set_element_value`, `read_text` | Implemented, tested | Fake desktop for every refusal. **Live in TextEdit**: 39 controls by name (bold, italic, ...), the text read, replaced, and read again; **2026-12-17**: Bold turned on and off with `invoke_element`, and `wait_for` finding a new window and timing out. `read_table` not yet used live |
 | `launch_app` | Implemented, tested | Fake desktop; **live**: TextEdit and Calculator resolved and their Apple signatures verified, Terminal refused, an app outside `/Applications` refused; TextEdit opened |
-| Grants, banner, stop hotkey | Implemented, tested | `test_grants.py`, `test_banner_ax.py`. **Live 2026-11-29**: a grant for TextEdit showed the banner; a physical Control+Option+Esc stopped input, ended the grant at once, and the next input was refused |
-| Emergency stop (Control+Option+Esc only) | Implemented, tested | Fake desktop: the hotkey stops all input and ends grants, also mid-typing; input is refused while the hotkey is not held; the mouse stops nothing. **Live 2026-11-29**: a physical press stopped input and ended a grant. The screen-corner and mouse-movement stops were removed at the user's request |
-| `run_in_sandbox` (Docker) | Implemented, tested | `test_sandbox.py`; Docker Desktop for Mac is found and fingerprinted. The real-container test was skipped (Docker was not running) |
+| Grants, banner, stop hotkey | Implemented, tested | `test_grants.py`, `test_banner_ax.py`. **Live 2026-11-29**: a grant for TextEdit showed the banner; a physical Control+Option+Esc stopped input, ended the grant at once, and the next input was refused. **2026-12-17**: a 1-minute grant expired and the next input was asked again |
+| Emergency stop (Control+Option+Esc only) | Implemented, tested | Fake desktop: the hotkey stops all input and ends grants, also mid-typing; input is refused while the hotkey is not held; the mouse stops nothing. **Live 2026-11-29**: a physical press stopped input and ended a grant. **2026-12-17**: the press stopped two server processes at once, input and grant requests were refused without a question, and only `input resume` restored it. A press during typing is not tested live. The screen-corner and mouse-movement stops were removed at the user's request |
+| `run_in_sandbox` (Docker) | Implemented, tested | `test_sandbox.py`; Docker Desktop for Mac is found and fingerprinted. The real-container test was skipped (its image is not on the Mac): **no command has been run in a real container on macOS** |
 | `setup`, `doctor`, `config`, `audit` | Implemented, tested | Dry run on this Mac (finds Claude Desktop's config); `doctor` passes with a live MCP handshake |
-| Claude Code guard (hook) | Implemented, tested | `test_guard.py`, including the case and Unicode bypasses APFS allows. **Installed and live 2026-11-29**: `doctor` runs the installed hook; Claude Code asks before every command |
+| Claude Code guard (hook) | Implemented, tested | `test_guard.py`, including the case and Unicode bypasses APFS allows. **Installed and live 2026-11-29**: `doctor` runs the installed hook; Claude Code asks before every command. The development Mac has since left Bash out of the hook by choice, so `doctor` reports the guard as changed there |
 | Claude Code end to end | Tested | Live: headless Claude Code 2.1.332 found TODOs in a scratch workspace; **2026-11-29**, an interactive Claude Code session on the installed server called `get_platform_info` and listed the workspace. No API key |
 | Claude Desktop end to end | **Not tested** | `setup` can register it (`--clients desktop`); not used on this Mac |
 

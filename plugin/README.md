@@ -17,6 +17,11 @@ recorded in the audit log. Claude Code plans and decides; the server only execut
 | `.mcp.json` | The Universal AI Tools server, from the installed runtime |
 | `hooks/hooks.json` | The Claude Code guard (asks before commands, protects settings, audits) |
 
+**Tested so far (2026-12-17).** The plugin validates, and Claude Code has started its server and
+guard. The research, document, file, and desktop steps were run live by following the skills
+without the plugin installed. `browser-operator` has not been run against a real browser, and
+there is no record of the two agents being run live.
+
 ## Combining the operators
 
 Claude Code plans; each step goes to the skill whose tools fit it. Nothing runs a second

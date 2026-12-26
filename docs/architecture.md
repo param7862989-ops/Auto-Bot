@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes Universal AI Tools as of **Milestone 6 (Claude-native execution)**:
+This document describes Universal AI Tools as of **Milestone 7 (macOS)**:
 a local MCP execution service that Claude Desktop and Claude Code use to work on the user's
 Mac. Claude does all reasoning and planning. This package exposes individual operations (file
 tools, screen capture, mouse and keyboard input, controls by name through Accessibility,
@@ -880,9 +880,8 @@ Limits: the guard cannot confine an approved command, which can change everythin
 protects. A project's settings can set `disableAllHooks` (Claude Code reads the value left
 after settings precedence); the guard refuses Claude's file tools that change project
 settings, but not a command or a manual edit. A managed settings file with
-`allowManagedHooksOnly` would close that, and needs an administrator. The guard has been
-tested on the Mac by its test suite only; it has not yet been installed or used in a live
-Claude Code session on the Mac. MultiEdit's and
+`allowManagedHooksOnly` would close that, and needs an administrator. The guard was installed
+and used in live Claude Code sessions on the Mac from 2026-11-29. MultiEdit's and
 NotebookEdit's input fields are not in Claude Code's hook documentation; the guard checks
 `file_path`, `notebook_path`, and `path` for every change tool, and treats an unknown
 built-in tool whose name contains `Edit` or `Write` as a change.
@@ -978,9 +977,10 @@ accessory app (no Dock icon, never active) that shows a borderless, non-activati
 at the status window level, ignoring mouse events, on every Space, at the top centre of the
 main screen, and registers Control+Option+Esc with Carbon's `RegisterEventHotKey`: macOS
 reports only that combination, so no other keystroke is seen and no permission is needed.
-Only one process can hold the hotkey (both clients may run a helper); one that cannot register
-retries every 5 s. The helper quits when its stdin closes, that is, when the server exits. If
-it cannot start or cannot hold the hotkey, input is refused, because there would be no stop.
+The registration is not exclusive: with several server processes, each one's helper gets the
+press. A helper that cannot register (another app holds the combination) retries every 5 s.
+The helper quits when its stdin closes, that is, when the server exits. If it cannot start or
+cannot hold the hotkey, input is refused, because there would be no stop.
 
 ### Opening apps (`desktop/launch.py`)
 
@@ -1325,14 +1325,14 @@ a proof, and this section keeps the different kinds of evidence apart.
 
 | Environment | Filesystem | State |
 | ----------- | ---------- | ----- |
-| macOS 26.6, Apple Silicon, Python 3.13.18 | APFS (case-insensitive) | Run 2026-12-15: 2,921 tests pass, 2 skipped (Docker engine not running; the case-sensitive-volume rename) |
+| macOS 26.6, Apple Silicon, Python 3.13.18 | APFS (case-insensitive) | Run 2026-12-17: 2,942 tests pass, 2 skipped (the Docker image is not there; the case-sensitive-volume rename) |
 | macOS on Intel, older macOS versions | | Not run |
 | Case-sensitive APFS, HFS+, external or network volumes, iCloud placeholders | | Not tested |
-| GitHub Actions (`macos-latest`) | | Workflow updated, **not run yet** |
+| GitHub Actions (`macos-latest`) | | Passes on every push since 2026-12-04 (lint, types, tests; not the mutation check) |
 | Linux, Windows | | Not supported (Windows support was removed on 2026-11-27) |
 
 **Mutation check** (`tests/mutation_check.py`, each mutant removes one safeguard and must make a
-test fail). Latest full run (2026-12-15): 533 of 533 killed. Stage 1 (the core): 253 of 256 killed at first; the two real gaps it found were
+test fail). Latest full run (2026-12-17): 538 of 538 killed. Stage 1 (the core): 253 of 256 killed at first; the two real gaps it found were
 fixed (a test that passed by coincidence while a symlink was moved, and a test that killed the
 test runner instead of failing), and a redundant check in `launch.py` was removed. One mutant
 depends on timing and may survive a run, though the latest killed it: "concurrent attacker
@@ -1363,20 +1363,20 @@ check): 37 of 37 killed (2026-12-10).
 | Command execution on the Mac cannot be turned on | `test_fail_closed.py`, `test_file_mode_server.py`, `test_no_subprocess.py` |
 | The kept terminal module | Tested on macOS outside the server, including a `setsid` descendant stopped and a reused process id spared |
 | Approval over both MCP protocol generations | Tested in process with the MCP SDK's client, and over real stdio subprocesses |
-| Approval with Claude Code | Earlier (Windows): Claude Code 2.1.319 headless cancels the question and the write is refused. **Interactive approval not yet observed** |
+| Approval with Claude Code | Earlier (Windows): Claude Code 2.1.319 headless cancels the question and the write is refused. **Live on the Mac, 2026-12-17** (Claude Code 2.1.351): approved calls ran, and an answer after the time limit was refused. Pressing Deny has not been observed |
 | Approval with Claude Desktop | **Not tested** |
-| Mac approval alert | **Live:** shown and withdrawn after 3 s, counting as dismissed. The button mapping is tested as a pure function. **A person clicking "Allow" and "Don't Allow" has not been observed yet** |
+| Mac approval alert | **Live:** shown and withdrawn after 3 s, counting as dismissed. The button mapping is tested as a pure function. On 2026-11-29 both buttons were pressed through Accessibility, and a person clicked Allow |
 | Claude Code end to end | **Live on the Mac:** a read-only task typed into headless Claude Code 2.1.332 was planned by Claude and carried out through `list_files` and `search_files`, with no API key; the audit log recorded each call (MCP 2026-07-28, elicitation declared) |
 | Claude Desktop end to end | **Not tested.** `setup --dry-run` found its config in `~/Library/Application Support/Claude` |
-| Setup and doctor | `doctor` run on the Mac with a scratch config: 0 failures, live MCP handshake; the real install, registrations, and guard **not yet done on the Mac** |
+| Setup and doctor | `doctor` run on the Mac with a scratch config: 0 failures, live MCP handshake. Installed and registered with Claude Code on the Mac since 2026-11-29. On 2026-12-17 the README's install steps, run in an empty home folder, gave the same package files but newer dependency versions (`uv.lock` is not used) |
 | Screen capture and window list | **Live:** real windows listed with titles; a screenshot of the whole display in true colour, scaled from 1,470 points |
 | Mouse and keyboard input | **Live, in TextEdit, through the safety layer:** `launch_app` (Apple signature verified), Cmd+N, 86 characters typed and read back exactly, a click aimed from a screenshot and typing after it, and input to the Codex window refused. The automated suite sends no real input |
 | Controls by name | **Live, in TextEdit:** 39 controls listed with names and actions, the text area read, `set_element_value` replacing the text and read back; toggles recognised |
 | Banner and stop hotkey | **Live:** the banner shown at the top centre above other windows; a physical Control+Option+Esc stopped input and ended a grant (2026-11-29) |
 | `launch_app` trust rules | Tested with fake bundles (outside the trusted folders, unsigned, another identifier, a symlink) and live with TextEdit, Calculator, Terminal (refused), and Docker on the Desktop (refused) |
 | Sandbox | Tested with the suite; the live Docker test skipped because the Docker engine was not running |
-| Office files from `create_document` | Tested: valid packages that `read_document` reads back; macOS `textutil` reads the `.docx`; Quick Look thumbnails (`qlmanage`, no app opened) rendered all three formats once. **Not opened in Office or iWork apps** |
-| Multi-step workflows | **Simulated only** (`test_workflows.py`): a fixed script stands in for Claude Code, page text for WebFetch and Claude in Chrome, and a test-run subprocess for Claude Code's Bash. The tools run for real, through the MCP server, with a stand-in approval dialog. **Not run live** |
+| Office files from `create_document` | Tested: valid packages that `read_document` reads back; macOS `textutil` reads the `.docx`; Quick Look thumbnails (`qlmanage`, no app opened) rendered all three formats. **Live 2026-12-17:** the `.docx` opened in TextEdit. **Not opened in Office or iWork apps** |
+| Multi-step workflows | **Simulated** in the suite (`test_workflows.py`): a fixed script stands in for Claude Code, page text for WebFetch and Claude in Chrome, and a test-run subprocess for Claude Code's Bash. The tools run for real, through the MCP server, with a stand-in approval dialog. **Live 2026-12-17:** research to document, web page to spreadsheet (WebFetch, not a browser), file changes, and a TextEdit task, by following the skills without the plugin installed |
 
 **Races not tested:** mount or unmount during a call, a filesystem that changes underneath the
 server without normal rename semantics (network shares), and several attackers at once. A
