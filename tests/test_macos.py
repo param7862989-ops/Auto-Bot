@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 import unicodedata
@@ -119,6 +120,10 @@ def test_a_reused_process_id_is_never_killed() -> None:
 
         descendants.kill()
 
+        # A kill is delivered asynchronously: give one the time to take effect, so that a
+        # busy machine cannot make a killed process look alive.
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            bystander.wait(timeout=2)
         assert bystander.poll() is None
         assert terminal._start_time(bystander.pid) == started
     finally:

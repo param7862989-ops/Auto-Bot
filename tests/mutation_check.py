@@ -756,15 +756,15 @@ MUTANTS: list[Mutant] = [
     Mutant(
         "a deferred answer is not bound to its call",
         GATE,
-        "            or pending.digest != digest\n",
-        "",
+        "        if pending is None or pending.tool != tool or pending.digest != digest:\n",
+        "        if pending is None or pending.tool != tool:\n",
         GATE_TESTS,
     ),
     Mutant(
         "a deferred answer can be replayed",
         GATE,
-        "        pending = self._pending.pop(nonce, None) if isinstance(nonce, str) else None\n",
-        "        pending = self._pending.get(nonce) if isinstance(nonce, str) else None\n",
+        "        pending = self._pending.pop(nonce, None)\n",
+        "        pending = self._pending.get(nonce)\n",
         GATE_TESTS,
     ),
     Mutant(
@@ -1286,8 +1286,8 @@ MUTANTS: list[Mutant] = [
     Mutant(
         "an approval question is asked though its record failed",
         GATE,
-        "                if not self._audit.try_record(\n",
-        "                if False and not self._audit.try_record(\n",
+        '                if not self._audit.try_record("approval_requested", requested):\n',
+        '                if False and not self._audit.try_record("approval_requested", requested):\n',
         FAIL_CLOSED_TESTS,
     ),
     Mutant(
@@ -3573,6 +3573,144 @@ MUTANTS: list[Mutant] = [
             ),
         )
     ],
+    # Milestone 1: refusals before approval, approval reasons, long numbers, locked installs,
+    # and the guard's coverage in doctor.
+    *[
+        Mutant(f"milestone 1: {name}", file, old, new, tests)
+        for name, file, old, new, tests in (
+            (
+                "an impossible change is asked about before it is refused",
+                GATE,
+                "            self._precheck(spec, validated)\n",
+                "            pass\n",
+                ("tests/test_approval_order.py",),
+            ),
+            (
+                "the early check skips the policy",
+                WORKSPACE,
+                '        relative = "/".join(parts)\n        _enforce(parts, operation, relative)\n'
+                "        self._require_unprotected(self._lexical(parts), relative, moving=moving)",
+                '        relative = "/".join(parts)\n'
+                "        self._require_unprotected(self._lexical(parts), relative, moving=moving)",
+                ("tests/test_approval_order.py",),
+            ),
+            (
+                "the early check skips protected locations",
+                WORKSPACE,
+                "        _enforce(parts, operation, relative)\n"
+                "        self._require_unprotected(self._lexical(parts), relative, moving=moving)\n",
+                "        _enforce(parts, operation, relative)\n",
+                SELF_MODIFICATION_TESTS,
+            ),
+            (
+                "the early check lets an existing entry be created",
+                WORKSPACE,
+                "            pass  # a link is something that exists\n"
+                "        raise WorkspaceError(f\"already exists: '{relative}'\")\n",
+                "            pass  # a link is something that exists\n        return relative\n",
+                ("tests/test_approval_order.py",),
+            ),
+            (
+                "an early check that breaks lets the call run unasked",
+                GATE,
+                "            logger.exception(\"the early check of '%s' failed; asking as usual\", "
+                "spec.name)\n",
+                "            raise ToolCallError('x') from None\n",
+                ("tests/test_approval_order.py",),
+            ),
+            (
+                "an expired question is never ended",
+                GATE,
+                "        self.expire_pending()\n        record = self._new_record(name, ctx)\n",
+                "        record = self._new_record(name, ctx)\n",
+                ("tests/test_approval_lifecycle.py",),
+            ),
+            (
+                "a late answer is not told apart from a made-up one",
+                GATE,
+                "        if pending is None and nonce in self._expired:\n",
+                "        if False:\n",
+                ("tests/test_approval_lifecycle.py",),
+            ),
+            (
+                "an unanswered question is ended with the wrong reason",
+                GATE,
+                '"reason": "timed_out" if timed_out else "cancelled",',
+                '"reason": "cancelled",',
+                ("tests/test_approval_lifecycle.py",),
+            ),
+            (
+                "a denial is recorded with another reason",
+                GATE,
+                '    ApprovalDecision.DENIED: "denied",\n',
+                '    ApprovalDecision.DENIED: "cancelled",\n',
+                ("tests/test_approval_lifecycle.py",),
+            ),
+            (
+                "an emergency-stop refusal is not recorded as one",
+                DESKTOP,
+                '    audit_reason = "emergency_stop"\n',
+                '    audit_reason = "invalid_operation"\n',
+                ("tests/test_stop_audit.py",),
+            ),
+            (
+                "a whole number a client may have rounded is written as exact",
+                "document_writer.py",
+                "                and abs(value) > MAX_TRANSMITTED_INTEGER\n",
+                "                and abs(value) > MAX_TRANSMITTED_INTEGER + 1\n",
+                ("tests/test_document_writer.py",),
+            ),
+            (
+                "install resolves dependencies itself",
+                CLIENTS,
+                '[*pip, "--require-hashes", "--no-deps", "-r", str(source / RUNTIME_REQUIREMENTS)]',
+                '[*pip, "--upgrade", "-r", str(source / RUNTIME_REQUIREMENTS)]',
+                ("tests/test_install_lock.py",),
+            ),
+            (
+                "install may download a build backend",
+                CLIENTS,
+                '"--no-build-isolation", "--no-index", str(source)]',
+                "str(source)]",
+                ("tests/test_install_lock.py",),
+            ),
+            (
+                "a dependency at another version passes",
+                CLIENTS,
+                "        elif got is not None and got != version:\n",
+                "        elif False:\n",
+                ("tests/test_install_lock.py",),
+            ),
+            (
+                "a hook matcher of names is read as a substring",
+                CLIENTS,
+                '        return tool in matcher.split("|")\n',
+                "        return tool in matcher\n",
+                GUARD_SETUP_TESTS,
+            ),
+            (
+                "doctor accepts a guard that leaves out a file tool",
+                CLI,
+                "    if holes:\n",
+                "    if False:\n",
+                GUARD_SETUP_TESTS,
+            ),
+            (
+                "doctor reports a narrowed guard as complete",
+                CLI,
+                "        if coverage.unchecked:\n            # A narrowed hook",
+                "        if False:\n            # A narrowed hook",
+                GUARD_SETUP_TESTS,
+            ),
+            (
+                "doctor sends Bash to a guard that never sees it",
+                CLI,
+                "    if not sees_commands:\n",
+                "    if False:\n",
+                GUARD_SETUP_TESTS,
+            ),
+        )
+    ],
 ]
 
 
@@ -3591,8 +3729,8 @@ def classify_failure(report: Path) -> tuple[str, str]:
 
 
 # What the tests read from the repository: the code, the tests, and the plugin they check.
-COPIED_FOLDERS = ("src", "tests", "plugin", ".claude-plugin")
-COPIED_FILES = ("pyproject.toml", ".env.example", ".gitignore")
+COPIED_FOLDERS = ("src", "tests", "plugin", ".claude-plugin", "requirements")
+COPIED_FILES = ("pyproject.toml", "uv.lock", ".env.example", ".gitignore")
 
 
 def make_copy(scratch: Path, prefix: str) -> Path:
