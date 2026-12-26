@@ -94,7 +94,9 @@ class SheetInput(BaseModel):
         Field(
             max_length=MAX_ROWS,
             description="Rows of cell values, top to bottom: text, numbers, true/false, or "
-            "null for an empty cell. Text is always stored as text, never as a formula.",
+            "null for an empty cell. Text is always stored as text, never as a formula. Send a "
+            "whole number of more than 15 digits (an ID, an account number) as text: as a "
+            "number, its last digits can change before it gets here.",
         ),
     ]
     header: Annotated[

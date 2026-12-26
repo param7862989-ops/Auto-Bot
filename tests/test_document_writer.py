@@ -319,6 +319,16 @@ def test_cells_keep_their_types_and_text_is_never_a_formula() -> None:
     assert "12345678901234567" in strings
 
 
+def test_the_schema_says_to_send_long_numbers_as_text() -> None:
+    # A JavaScript client (Claude Code) turns 12345678901234567890 into 12345678901234567000
+    # before the server sees it, so the schema the client reads has to say so.
+    rows = CreateDocumentInput.model_json_schema()["$defs"]["SheetInput"]["properties"]["rows"]
+    assert "more than 15 digits" in rows["description"]
+    sheets = [{"name": "IDs", "rows": [["12345678901234567890"]]}]
+    _, data, _, _ = build(arguments(path="t.xlsx", sheets=sheets))
+    assert "12345678901234567890" in parts(data)["xl/sharedStrings.xml"].decode()
+
+
 @pytest.mark.parametrize(
     ("text", "stored"),
     [
