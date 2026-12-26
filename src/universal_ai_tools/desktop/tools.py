@@ -845,8 +845,7 @@ class Desktop:
             raise InputRefused(
                 f"the emergency stop hotkey {STOP_HOTKEY} is not active (its helper did not "
                 "start, or another app holds the combination), and it is the only way to stop "
-                "input, so nothing was sent. Another Claude session may hold it: input works "
-                "in one session at a time."
+                "input, so nothing was sent."
             )
 
     def refusal(self, window: WindowInfo) -> str | None:

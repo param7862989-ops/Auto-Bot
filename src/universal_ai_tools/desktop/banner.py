@@ -222,8 +222,8 @@ def _run_helper() -> int:
     def report_hotkey() -> None:
         print(HOTKEY_MESSAGE, flush=True)
 
-    # Only one process can hold the hotkey (Claude Desktop and Claude Code may each run a
-    # helper). One that could not register keeps trying, so the hotkey outlives the other.
+    # Every server process runs a helper, and each gets the press: the registration is not
+    # exclusive. One that could not register (another app holds it) keeps trying.
     hotkey: dict[str, Any] = {"held": None, "tried": 0.0}
 
     def register() -> None:
