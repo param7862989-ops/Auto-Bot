@@ -574,3 +574,126 @@ def test_doctor_fails_a_guard_that_differs_from_setup(
 
     assert doctor("--config", str(config), "--no-handshake") == 1
     assert "FAIL  Claude Code guard: the PreToolUse hook" in capsys.readouterr().out
+
+
+# The guard's coverage: full, narrowed on purpose, or broken.
+
+# The development Mac's own matcher (2026-12-26): every file tool, PowerShell, but not Bash.
+NARROWED = "Write|Edit|MultiEdit|NotebookEdit|Read|Glob|Grep|NotebookRead|LS|PowerShell"
+
+
+def _guard_with_matcher(
+    tmp_path: Path, fake: FakeClients, monkeypatch: pytest.MonkeyPatch, matcher: str
+) -> Path:
+    config = tmp_path / "state" / "config.toml"
+    assert setup(
+        "--workspace", str(tmp_path / "scratch"), "--create-workspace", "--config", str(config),
+        "--clients", "", "--yes",
+    ) == 0  # fmt: skip
+    monkeypatch.setattr(cli, "_installed_runtime", lambda: Path(sys.executable))
+    hooks = clients.guard_hooks(sys.executable, config)
+    hooks["PreToolUse"][0]["matcher"] = matcher
+    fake.user_settings.parent.mkdir(parents=True, exist_ok=True)
+    fake.user_settings.write_text(json.dumps({"hooks": hooks}), encoding="utf-8")
+    return config
+
+
+def test_doctor_explains_a_guard_narrowed_to_leave_out_bash(
+    tmp_path: Path,
+    fake: FakeClients,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = _guard_with_matcher(tmp_path, fake, monkeypatch, NARROWED)
+    before = fake.user_settings.read_bytes()
+    capsys.readouterr()
+
+    assert doctor("--config", str(config), "--no-handshake") == 0  # not a failure
+    out = capsys.readouterr().out
+    line = next(x for x in out.splitlines() if "Claude Code guard" in x)
+    assert line.startswith("  WARN  Claude Code guard: active but narrowed"), line
+    # Honest about the gap: Bash is neither claimed as checked nor sent to the self-test.
+    assert "leaves out Bash, so" in line  # Bash alone: PowerShell is still covered
+    assert "does not check Bash before it runs" in line
+    assert "Claude Code's own permission rules" in line
+    assert "Bash calls are still recorded in the audit log after they run" in line
+    assert "refuses a change to Claude's settings" in line
+    assert "commands are not sent to it" in line
+    assert "asks before every command" not in out
+    # Never told to undo the choice.
+    assert "--clients code" not in out
+    assert "nothing needs fixing" in line
+    assert fake.user_settings.read_bytes() == before  # doctor changes nothing
+
+
+def test_doctor_fails_a_guard_narrowed_past_the_file_tools(
+    tmp_path: Path,
+    fake: FakeClients,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = _guard_with_matcher(tmp_path, fake, monkeypatch, "Edit|Read|Bash")
+    capsys.readouterr()
+
+    assert doctor("--config", str(config), "--no-handshake") == 1
+    out = capsys.readouterr().out
+    assert (
+        "FAIL  Claude Code guard: the PreToolUse matcher leaves out MultiEdit, NotebookEdit, Write"
+        in out
+    )
+
+
+def test_doctor_fails_a_guard_without_its_check_before_each_call(
+    tmp_path: Path,
+    fake: FakeClients,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = _guard_with_matcher(tmp_path, fake, monkeypatch, "*")
+    settings = json.loads(fake.user_settings.read_text(encoding="utf-8"))
+    del settings["hooks"]["PreToolUse"]
+    fake.user_settings.write_text(json.dumps(settings), encoding="utf-8")
+    capsys.readouterr()
+
+    assert doctor("--config", str(config), "--no-handshake") == 1
+    assert "FAIL  Claude Code guard: there is no PreToolUse hook" in capsys.readouterr().out
+
+
+def test_doctor_reports_a_missing_guard_without_naming_a_client_setup(
+    tmp_path: Path, fake: FakeClients, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "state" / "config.toml"
+    assert setup(
+        "--workspace", str(tmp_path / "scratch"), "--create-workspace", "--config", str(config),
+        "--clients", "", "--yes",
+    ) == 0  # fmt: skip
+    capsys.readouterr()
+
+    doctor("--config", str(config), "--no-handshake")
+    out = capsys.readouterr().out
+    assert "WARN  Claude Code guard: not installed" in out
+    assert "--clients code" not in out
+
+
+@pytest.mark.parametrize(
+    ("matcher", "tool", "covers"),
+    [
+        ("*", "Bash", True),
+        ("", "Bash", True),
+        (None, "Bash", True),
+        (NARROWED, "Bash", False),
+        (NARROWED, "PowerShell", True),
+        (NARROWED, "Write", True),
+        ("Write|Edit", "MultiEdit", False),  # a list of names: exact, not a substring
+        ("Edit", "NotebookEdit", False),
+        ("NotebookEdit", "Edit", False),  # nor a name inside a longer one
+        (".*Edit", "MultiEdit", True),  # a regular expression
+        ("^(Write|Read)$", "Bash", False),
+        ("(", "Bash", False),  # not a valid expression: covers nothing
+        (["Bash"], "Bash", False),
+    ],
+)
+def test_hook_matchers_are_read_as_claude_code_reads_them(
+    matcher: object, tool: str, covers: bool
+) -> None:
+    assert clients.matcher_covers(matcher, tool) is covers

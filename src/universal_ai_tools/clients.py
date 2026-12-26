@@ -635,6 +635,25 @@ def installed_guard(path: Path) -> list[dict[str, Any]]:
     return found
 
 
+def matcher_covers(matcher: object, tool: str) -> bool:
+    """Whether Claude Code runs a hook group with this ``matcher`` for ``tool``.
+
+    As Claude Code reads it: missing, ``""``, or ``"*"`` is every tool; names and ``|``
+    only is a list of exact names; anything else is a regular expression searched in the
+    name. A matcher that is not a string, or not a valid expression, covers nothing.
+    """
+    if matcher is None or matcher in ("", "*"):
+        return True
+    if not isinstance(matcher, str):
+        return False
+    if re.fullmatch(r"[A-Za-z0-9_|]+", matcher):
+        return tool in matcher.split("|")
+    try:
+        return re.search(matcher, tool) is not None
+    except re.error:
+        return False
+
+
 def run_claude(command: list[str], cwd: Path | None = None) -> tuple[int, str]:
     """Run a ``claude`` CLI command. Returns its exit code and combined output."""
     try:

@@ -19,6 +19,7 @@ import platform
 import re
 import sys
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -582,14 +583,100 @@ def _guard_test(options: argparse.Namespace) -> int:
         print("the guard is not installed; run setup")
         return 1
     try:
-        print(_guard_self_test(pre[0], _config_path(options)))
+        coverage = _guard_coverage(handlers, _config_path(options))
+        print(
+            _guard_self_test(pre[0], _config_path(options), sees_commands=coverage.commands_checked)
+        )
+        if coverage.unchecked:
+            print(coverage.describe())
     except RuntimeError as exc:
         print(f"FAILED: {exc}")
         return 1
     return 0
 
 
-def _guard_self_test(handler: dict[str, Any], config_path: Path) -> str:
+@dataclass(frozen=True)
+class _GuardCoverage:
+    """Which of Claude Code's own tools the installed guard sees before they run."""
+
+    unchecked: tuple[str, ...]
+    """Tools the guard handles that no PreToolUse matcher covers."""
+    audited_after: tuple[str, ...]
+    """Of those, the ones a PostToolUse matcher still records after they run."""
+
+    @property
+    def commands_checked(self) -> bool:
+        return "Bash" not in self.unchecked
+
+    def describe(self) -> str:
+        left = ", ".join(self.unchecked)
+        recorded = (
+            f"; {', '.join(self.audited_after)} calls are still recorded in the audit log "
+            "after they run"
+            if self.audited_after
+            else ""
+        )
+        run = "it runs" if len(self.unchecked) == 1 else "they run"
+        return (
+            f"active but narrowed: its matcher leaves out {left}, so this guard does not "
+            f"check {left} before {run} (only Claude Code's own permission rules and "
+            f"prompts do){recorded}. If you narrowed it on purpose, nothing needs fixing; "
+            "'setup' would widen it to every tool again"
+        )
+
+
+def _guard_coverage(handlers: list[dict[str, Any]], config_path: Path) -> _GuardCoverage:
+    """What the installed guard covers.
+
+    Raises:
+        RuntimeError: If it is broken: a hook event is missing, its command is not the one
+            this install runs, the check before a call does not block when the guard cannot
+            run, or it leaves out a tool that changes files (protected files would then be
+            changeable).
+    """
+    from universal_ai_tools import clients
+    from universal_ai_tools.guard import CHANGE_TOOLS, COMMAND_TOOLS, READ_TOOLS
+
+    runtime = _installed_runtime()
+    expected = clients.guard_hooks(str(runtime or sys.executable), config_path)
+    matchers: dict[str, list[object]] = {}
+    for event, groups in expected.items():
+        found = [h for h in handlers if h["_event"] == event]
+        if not found:
+            raise RuntimeError(f"there is no {event} hook; the guard cannot work without it")
+        # Only a hook that runs exactly what this install runs counts.
+        want = groups[0]["hooks"][0]
+        matchers[event] = [
+            h.get("_matcher")
+            for h in found
+            if {k: v for k, v in h.items() if not k.startswith("_")} == want
+        ]
+        if not matchers[event]:
+            shown = {k: v for k, v in found[0].items() if not k.startswith("_")}
+            raise RuntimeError(
+                f"the {event} hook runs a different command, config, timeout, or failure "
+                f"rule than this install: {shown}. Correct it in "
+                f"{clients.claude_user_settings_path()}"
+            )
+
+    def covered(event: str, tool: str) -> bool:
+        return any(clients.matcher_covers(m, tool) for m in matchers[event])
+
+    tools = sorted(CHANGE_TOOLS) + sorted(READ_TOOLS) + sorted(COMMAND_TOOLS)
+    unchecked = tuple(t for t in tools if not covered("PreToolUse", t))
+    holes = sorted(CHANGE_TOOLS & set(unchecked))
+    if holes:
+        raise RuntimeError(
+            f"the PreToolUse matcher leaves out {', '.join(holes)}: changes to Claude's "
+            "settings and other protected files would not be refused"
+        )
+    audited = tuple(t for t in unchecked if covered("PostToolUse", t))
+    return _GuardCoverage(unchecked, audited)
+
+
+def _guard_self_test(
+    handler: dict[str, Any], config_path: Path, *, sees_commands: bool = True
+) -> str:
     """Run an installed PreToolUse handler on three sample calls.
 
     Raises:
@@ -627,6 +714,9 @@ def _guard_self_test(handler: dict[str, Any], config_path: Path) -> str:
         )
     if run.code != 0 or run.stdout.strip():
         raise RuntimeError(f"an ordinary Write was not left to Claude Code (exit {run.code})")
+    checked = "refuses a change to Claude's settings and leaves an ordinary file to Claude Code"
+    if not sees_commands:
+        return checked + "; commands are not sent to it"
     run = clients.run_guard_handler(
         handler, {**base, "tool_name": "Bash", "tool_input": {"command": "echo self-test"}}
     )
@@ -636,12 +726,16 @@ def _guard_self_test(handler: dict[str, Any], config_path: Path) -> str:
     expected = "ask" if commands == "ask" else "pass"
     if run.code != 0 or decision != expected:
         raise RuntimeError(f"a command got '{decision}' (exit {run.code}), expected '{expected}'")
-    return "refuses a change to Claude's settings, leaves an ordinary file to Claude Code, and " + (
-        "asks before every command"
-        if commands == "ask"
-        else "leaves routine checks to Claude Code"
-        if commands == "routine"
-        else "leaves commands to Claude Code"
+    return (
+        checked
+        + ", and "
+        + (
+            "asks before every command"
+            if commands == "ask"
+            else "leaves routine checks to Claude Code"
+            if commands == "routine"
+            else "leaves commands to Claude Code"
+        )
     )
 
 
@@ -1179,26 +1273,17 @@ def _doctor(options: argparse.Namespace) -> int:
         handlers = clients.installed_guard(clients.claude_user_settings_path())
         if not handlers:
             raise _Warn(
-                "not installed: Claude Code's own Bash, Write, and Edit tools are "
-                f"checked only by Claude Code's own permissions; run: {APP_NAME} setup"
+                "not installed: Claude Code's own Bash, Write, Edit, and Read calls are "
+                "checked only by Claude Code's own permissions. 'setup' can install it, for "
+                "every tool, Bash included"
             )
-        runtime = _installed_runtime()
-        expected = clients.guard_hooks(str(runtime or sys.executable), path)
-        found = {
-            event: [
-                {k: v for k, v in h.items() if not k.startswith("_")}
-                for h in handlers
-                if h["_event"] == event and h.get("_matcher") == "*"
-            ]
-            for event in clients.GUARD_EVENTS
-        }
-        for event, groups in expected.items():
-            if found[event] != groups[0]["hooks"]:
-                raise RuntimeError(
-                    f"the {event} hook is missing or differs from what setup installs; run setup"
-                )
+        coverage = _guard_coverage(handlers, path)
         pre = next(h for h in handlers if h["_event"] == "PreToolUse")
-        return _guard_self_test(pre, path)
+        tested = _guard_self_test(pre, path, sees_commands=coverage.commands_checked)
+        if coverage.unchecked:
+            # A narrowed hook (often on purpose): a warning that says what it leaves out.
+            raise _Warn(f"{coverage.describe()}. Self-test: {tested}")
+        return f"{tested}; it sees every tool before it runs"
 
     report.check("Claude Code guard", guard)
     if not options.no_handshake:
