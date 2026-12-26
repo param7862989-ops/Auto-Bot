@@ -487,6 +487,14 @@ Every MCP call reaches its handler only through `Gate.call`:
    only read-only. File mode: `READ_ONLY` runs; every other risk needs approval under the
    capability's policy, `every_call` or `once_per_session`; `EXECUTE`, the terminal, and
    unknown capabilities are always `every_call`.
+2a. The tool's `precheck`, if it has one: the file-changing tools call
+   `Workspace.check_change`, which applies the same path rules the change will (syntax,
+   policy, protected locations, files Claude Code runs) and then looks at the path as it is
+   (it must exist, or must not and have a real parent directory). A refusal here is a
+   `refused` record with reason `invalid_operation`, and nobody is asked. It only refuses:
+   the handler checks everything again on the directories it opens after approval, so the
+   time between the two checks cannot let anything through, and a precheck that fails
+   unexpectedly is logged and the question is asked as before.
 3. Approval, one question at a time, bounded by `[approval] timeout_seconds`. The complete
    question is rendered for the chosen channel's display limits first; if it does not fit,
    the decision is `too_large` and nothing is shown or run.
@@ -507,12 +515,29 @@ canonical form, so the human sees exactly the arguments that will run.
 **Audit records.** In file mode every tool call is recorded, read-only ones included: `session`,
 `call`, the client's `request` id, `client`, `protocol`, `tool`, `operation` (a fixed word per
 tool), `risk`, `target`, `arguments_sha256`, `permission` (`allowed` or `approval_required`)
-and `policy`, `approval` (decision and channel), `status`, and on failure `error` and
+and `policy`, `approval` (decision and channel), `reason`, `status`, and on failure `error` and
 `error_class` (`not_found`, `policy_refused`, `protected_path`, `outside_workspace`,
 `link_refused`, `hard_link_refused`, `invalid_path`, `too_large`, `not_approved`,
 `invalid_arguments`, `unknown_tool`, `refused_by_tool`, `filesystem_error`, `internal_error`).
 Calls refused before they could run, including an unknown tool or invalid arguments, are
-`refused` records. The SDK rejects some of these before the gate sees them, so
+`refused` records. Each `refused` record, and each record of a call that needed approval,
+has a `reason` from a fixed set: the approval decision (`approved`, `denied`, `timed_out`,
+`cancelled`, `invalid_answer`, `unavailable`, `too_large`, the `REASONS` table), or the
+refusing error's `audit_reason` (`invalid_operation` by default, `emergency_stop` for
+`InputStopped`, `late_response` and `unknown_approval` for answers that match no open
+question).
+
+**A deferred question's life.** For a 2026-07-28 client the gate keeps each open question
+(`_Pending`) with a random `approval_id` and its `approval_requested` record. The nonce sent
+to the client is never logged; `approval_id` links the records instead. The question ends
+once: when the matching retry arrives (`started`/`finished` or `refused`, with the id), or,
+when it has expired, as `approval_ended` with `status: unanswered` and `reason: timed_out`.
+That is written by `Gate.expire_pending`, which every call, every new question, and every
+retry runs first, and which `server.main` runs with `stopping=True` when the server exits,
+ending what is still open as `cancelled`. Expired nonces are remembered (the latest 256) so
+that a late answer is refused as `late_response` and a made-up one as `unknown_approval`;
+neither can approve anything, because an expired question is no longer in `_pending`. A
+server killed with a signal writes no end for its open questions. The SDK rejects some of these before the gate sees them, so
 `_Server.call_tool` sends calls to an unknown tool or with an unknown argument to the gate and
 reports the SDK's own rejections (wrong types, missing fields) to `Gate.record_rejected`. That
 record names the tool's arguments at fault and the kind of error, never a value or a key inside
@@ -669,7 +694,13 @@ model refuses everything it can before the approval is asked: a content field th
 match the extension, characters XML cannot hold, a non-finite number, a reserved or repeated
 sheet name, too many cells, bullets nested too deep. All text is escaped; a cell is a string,
 number, or boolean, and never a formula, so text from an untrusted page cannot become a
-calculation in the user's spreadsheet. The approval shows the whole content (`render`), and
+calculation in the user's spreadsheet. A whole number of 10^15 or more is stored as text,
+digit for digit, because Excel keeps 15 significant digits. One beyond 2^53 - 1 is refused:
+Claude Code parses arguments in JavaScript, whose numbers are doubles, so such a number may
+arrive with other last digits (12345678901234567890 arrives as 12345678901234567000), and the
+JSON the server receives carries no sign of it. Below that limit every whole number arrives
+exactly. The server cannot recover digits a client changed; it can only refuse to present a
+number past that limit as exact. The approval shows the whole content (`render`), and
 the audit log records only the path, format, and size. The file goes through
 `Workspace.create_file`, so it never overwrites and the path rules are `write_file`'s. It is
 then read back through `Workspace.read_bytes` and parsed with `documents.extract_text`, the
@@ -1033,9 +1064,17 @@ object, backs up, re-reads before writing (refusing if the file changed meanwhil
 writes atomically. Claude Code is changed only through `claude mcp add-json --scope user`;
 `~/.claude.json` is only read, to detect existing and shadowing `local` registrations.
 `doctor` starts the server from the registration entry and performs a real MCP handshake,
-compares the runtime's package with the checkout's, checks that the installed hook entries
-are exactly what `setup` writes, and runs the installed `PreToolUse` hook on three sample
-calls (a refused change to Claude's settings, an ordinary change, a command).
+compares the runtime's package with the checkout's and its dependency versions with the lock,
+and checks the guard: each event's hook must run exactly what `setup` writes (command,
+config, timeout, `onFailure: block` before a call). It then reads the `PreToolUse`
+matchers as Claude Code does (`clients.matcher_covers`: `*` or empty is every tool, names
+joined by `|` are exact names, anything else a regular expression) and works out which of the
+guard's tools are not checked before they run. Leaving out a file-changing tool is a
+failure; leaving out others, such as Bash, is a warning that names them and says only Claude
+Code's own permissions apply to them, and whether `PostToolUse` still records them. The
+installed hook is then run on sample calls (a refused change to Claude's settings, an
+ordinary change, and a command only if commands reach it). `install` and `doctor` never
+suggest running `setup` to widen a narrowed guard.
 
 ### Removed: the API agent
 
@@ -1155,7 +1194,7 @@ injection). The model is treated as able to request anything its tools allow.
 
 | Dependency          | Why                                                          |
 | ------------------- | ------------------------------------------------------------ |
-| `mcp` (>=2.3, <3)   | Official MCP Python SDK: server, stdio transport, test client |
+| `mcp` (>=2.3, <3; locked 2.3.0) | Official MCP Python SDK: server, stdio transport, test client |
 | `pydantic` (>=2.12) | Config validation and tool output models (also used by `mcp`) |
 | `pyobjc-framework-Quartz`, `-ApplicationServices`, `-Cocoa`, `-Security` (>=12, <14) | Windows, screenshots, and events; Accessibility; AppKit (apps, the banner); code signatures. Imported only when the screen or input tools are enabled |
 | `pytest` (dev)      | Test runner; async tests use anyio's bundled pytest plugin   |
@@ -1167,7 +1206,22 @@ The filesystem tools use only the standard library (`os`, `stat`, `re`, `fcntl`,
 for `renameatx_np`), as do the document reader and writer (`zipfile`, `xml.etree`). The approval alert uses `ctypes` into CoreFoundation, and the terminal
 uses `ctypes` into `libproc`, so neither needs PyObjC. Python 3.13 is required (installed on
 the development Mac with `uv`). The build backend is `hatchling`. The version is defined
-once, in `universal_ai_tools.__version__`.
+once, in `universal_ai_tools.__version__`: hatchling reads it for the package metadata, and the
+CLI, the server's `serverInfo`, `get_platform_info`, and the plugin manifest (checked by
+`test_plugin.py`) use it.
+
+**Locked versions.** The ranges above are what the package accepts; what is installed is
+`uv.lock`, which pins every package, hatchling included (dependency group `build`), with
+file hashes. `requirements/runtime.txt` and `requirements/ci.txt` are `uv export`s of it, and
+`test_install_lock.py` fails if either no longer matches the lock (it parses `uv.lock` with
+`tomllib`, so CI needs no uv). `install` runs `pip install --require-hashes --no-deps -r
+requirements/runtime.txt` and then `pip install --force-reinstall --no-deps
+--no-build-isolation --no-index <checkout>`, so pip resolves and downloads nothing beyond
+the lock, then compares each installed distribution's metadata with the lock
+(`clients.dependency_differences`): a locked package must be at its version, or be absent
+only if its line has an environment marker; anything unlisted is reported. A dependency
+already at its version is not reinstalled, so an update replaces a running server's compiled
+files only when the lock changes them.
 
 ## Testing strategy
 
@@ -1325,14 +1379,17 @@ a proof, and this section keeps the different kinds of evidence apart.
 
 | Environment | Filesystem | State |
 | ----------- | ---------- | ----- |
-| macOS 26.6, Apple Silicon, Python 3.13.18 | APFS (case-insensitive) | Run 2026-12-17: 2,942 tests pass, 2 skipped (the Docker image is not there; the case-sensitive-volume rename) |
+| macOS 26.6, Apple Silicon, Python 3.13.18 | APFS (case-insensitive) | Run 2026-12-26: 3,007 tests pass, 2 skipped (Docker is not running; the case-sensitive-volume rename), both in the development environment and against a non-editable install from `requirements/ci.txt` |
 | macOS on Intel, older macOS versions | | Not run |
 | Case-sensitive APFS, HFS+, external or network volumes, iCloud placeholders | | Not tested |
-| GitHub Actions (`macos-latest`) | | Passes on every push since 2026-12-04 (lint, types, tests; not the mutation check) |
+| GitHub Actions (`macos-latest`) | | Passed on every push from 2026-12-04 to 2026-12-17 (lint, types, tests; not the mutation check). Not yet run with the locked install (0.2.0.dev0) |
 | Linux, Windows | | Not supported (Windows support was removed on 2026-11-27) |
 
 **Mutation check** (`tests/mutation_check.py`, each mutant removes one safeguard and must make a
-test fail). Latest full run (2026-12-17): 538 of 538 killed. Stage 1 (the core): 253 of 256 killed at first; the two real gaps it found were
+test fail). Latest full run (2026-12-26): 556 of 556 killed. Two earlier runs that day each
+left one survivor, "a reused process id is killed": under the load of a full run the test
+looked before SIGKILL had been delivered. The test now waits for the kill, and the mutant is
+killed even with the CPU busy. Run 2026-12-17: 538 of 538 killed. Stage 1 (the core): 253 of 256 killed at first; the two real gaps it found were
 fixed (a test that passed by coincidence while a symlink was moved, and a test that killed the
 test runner instead of failing), and a redundant check in `launch.py` was removed. One mutant
 depends on timing and may survive a run, though the latest killed it: "concurrent attacker
@@ -1368,7 +1425,7 @@ check): 37 of 37 killed (2026-12-10).
 | Mac approval alert | **Live:** shown and withdrawn after 3 s, counting as dismissed. The button mapping is tested as a pure function. On 2026-11-29 both buttons were pressed through Accessibility, and a person clicked Allow |
 | Claude Code end to end | **Live on the Mac:** a read-only task typed into headless Claude Code 2.1.332 was planned by Claude and carried out through `list_files` and `search_files`, with no API key; the audit log recorded each call (MCP 2026-07-28, elicitation declared) |
 | Claude Desktop end to end | **Not tested.** `setup --dry-run` found its config in `~/Library/Application Support/Claude` |
-| Setup and doctor | `doctor` run on the Mac with a scratch config: 0 failures, live MCP handshake. Installed and registered with Claude Code on the Mac since 2026-11-29. On 2026-12-17 the README's install steps, run in an empty home folder, gave the same package files but newer dependency versions (`uv.lock` is not used) |
+| Setup and doctor | `doctor` run on the Mac with a scratch config: 0 failures, live MCP handshake. Installed and registered with Claude Code on the Mac since 2026-11-29. On 2026-12-17 the README's install steps, run in an empty home folder, gave the same package files but newer dependency versions, because `uv.lock` was not used then; since 0.2.0.dev0 `install` uses it (see [Dependencies](#dependencies)) |
 | Screen capture and window list | **Live:** real windows listed with titles; a screenshot of the whole display in true colour, scaled from 1,470 points |
 | Mouse and keyboard input | **Live, in TextEdit, through the safety layer:** `launch_app` (Apple signature verified), Cmd+N, 86 characters typed and read back exactly, a click aimed from a screenshot and typing after it, and input to the Codex window refused. The automated suite sends no real input |
 | Controls by name | **Live, in TextEdit:** 39 controls listed with names and actions, the text area read, `set_element_value` replacing the text and read back; toggles recognised |

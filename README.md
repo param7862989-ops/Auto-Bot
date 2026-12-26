@@ -26,11 +26,14 @@ This package never calls a model API, has no provider SDK dependency, and reads 
 credentials. The earlier built-in API agent (`run_task`) was removed from the product and
 archived unchanged in [legacy/api-agent](legacy/api-agent/README.md).
 
-> **Status: Milestone 7 (macOS), pre-release (0.1.0).** The project now supports macOS only;
+> **Status: Milestone 7 (macOS), pre-release (0.2.0.dev0, unreleased).** The project now supports macOS only;
 > the Windows version is in Git history. It is used and tested with **Claude Code**; Claude
 > Desktop can be registered but has **not been tested**. See
 > [What is implemented and tested](#what-is-implemented-and-tested) for the exact state of
-> each capability, and [Not implemented yet](#not-implemented-yet).
+> each capability, [Known limitations](#known-limitations), and
+> [Not implemented yet](#not-implemented-yet). Changes are listed in
+> [CHANGELOG.md](CHANGELOG.md), and how to report a security problem in
+> [SECURITY.md](SECURITY.md).
 
 ## Capabilities
 
@@ -66,13 +69,15 @@ no Python 3.13, [uv](https://docs.astral.sh/uv/) installs one in your user folde
 administrator password: `uv python install 3.13`.
 
 ```bash
-# 1. Install, from the repository root
-uv venv --python 3.13 .venv          # or: python3.13 -m venv .venv
+# 1. Install, from the repository root, exactly the locked versions
+uv sync --frozen --no-dev            # or, without uv:
+#   python3.13 -m venv .venv
+#   .venv/bin/python -m pip install --require-hashes --no-deps -r requirements/runtime.txt
+#   .venv/bin/python -m pip install --no-deps --no-build-isolation --no-index -e .
 source .venv/bin/activate
-uv pip install -e .                  # or: python -m pip install -e .
 
 # 1b. Install the protected copy that the clients and the guard run
-#     (~/.universal-ai-tools/runtime; pip may download dependencies)
+#     (~/.universal-ai-tools/runtime; only the locked versions and hashes are downloaded)
 universal-ai-tools install
 
 # 2. See every change setup would make, without making any
@@ -87,8 +92,16 @@ universal-ai-tools setup --workspace ~/UniversalAITools-Scratch --create-workspa
 universal-ai-tools doctor
 ```
 
-Both installs take the newest dependency versions that `pyproject.toml` allows; `uv.lock` is not
-used, so two installs on different days can differ.
+**Every install gets the same versions.** `uv.lock` pins every dependency, the build backend
+(hatchling) included, with the hashes of its files. `install`, CI, and the steps above install
+from it (`requirements/runtime.txt` and `requirements/ci.txt` are exports of it) with
+`--require-hashes --no-deps`: pip resolves nothing, upgrades nothing, and refuses a file whose
+hash differs. The package itself is then built offline (`--no-build-isolation --no-index`)
+by the locked hatchling. `install` ends by comparing every installed version with the lock and
+fails if one differs; `doctor` does the same check. What is not pinned: pip itself and the
+Python interpreter (3.13.x), which come from your Python installation, and the hatchling that
+`uv sync` uses to build the checkout's own editable install (uv picks it; the runtime and CI
+use the locked one).
 
 Start with a **scratch workspace**: a new, empty folder that holds only files you are happy for
 Claude to read and change. `--create-workspace` creates it; it is checked first (not the disk
@@ -116,7 +129,10 @@ change and asks before making it**:
 5. Installs [the Claude Code guard](#the-claude-code-guard): three hook entries in
    `~/.claude/settings.json` (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, every tool).
    Every other setting and hook in that file is kept, and the old file is copied to
-   `settings.json.bak-<date>` first. Needs `universal-ai-tools install` first.
+   `settings.json.bak-<date>` first. Needs `universal-ai-tools install` first. If you have
+   narrowed the guard on purpose (for example, to leave Bash out), answer no to this step:
+   `setup` installs the guard for every tool and would widen it again. See
+   [A narrowed guard](#a-narrowed-guard).
 
 Both clients start the server as `python -I -m universal_ai_tools.server`, with only
 `UNIVERSAL_AI_TOOLS_CONFIG` in its environment; once `install` has run, that is the runtime's
@@ -129,6 +145,42 @@ to every question; use it only after a dry run).
 
 Then **quit Claude Desktop completely** (Claude ▸ Quit Claude, or Cmd+Q) and open it again.
 In Claude Code, start a new session, or run `/mcp` and reconnect.
+
+### Upgrading
+
+From the checkout, after getting the new version (for example `git pull`):
+
+```bash
+uv sync --frozen --no-dev            # the checkout's own environment, as locked
+universal-ai-tools install           # the runtime: shows the commands, then asks
+universal-ai-tools doctor            # compares the runtime's code and versions with the lock
+```
+
+Then run `/mcp` in Claude Code and reconnect (quit and reopen Claude Desktop). `install`
+installs exactly the locked versions into the existing runtime: a dependency whose version
+did not change is left alone, one that changed is replaced, and the package's own files are
+replaced. It does not register anything or touch Claude Code's settings, so a registration or
+a narrowed guard you already have is kept; there is no need to run `setup` again. A package
+that an older version needed and the lock no longer lists is reported but not removed; to
+start clean, delete `~/.universal-ai-tools/runtime` and run `install` again. The version
+(`universal-ai-tools --version`, and `get_platform_info`) comes from one place,
+`src/universal_ai_tools/__init__.py`, which the package metadata, the CLI, the server, and
+the plugin manifest all use.
+
+### Updating a dependency (maintainers)
+
+Versions change only on purpose, in one place:
+
+```bash
+uv lock --upgrade-package mcp        # or: uv lock --upgrade (everything); edit pyproject.toml first for a new range
+uv export --frozen --no-dev --group build --no-emit-project -o requirements/runtime.txt
+uv export --frozen --no-dev --group build --extra dev --no-emit-project -o requirements/ci.txt
+uv sync --frozen
+python -m pytest                     # test_install_lock.py fails if an export is stale
+```
+
+Commit `uv.lock` and both exports together. CI installs from `requirements/ci.txt`, so it
+tests the versions `install` will use.
 
 **macOS permissions.** The screen and input tools need two permissions, which macOS asks for
 once and you grant in **System Settings ▸ Privacy & Security**: **Screen & System Audio
@@ -201,10 +253,17 @@ program path, working directory, and time limit, the window and the text to type
 Only an explicit approval lets the call run. Deny, dismiss, cancel, an unclear answer, no
 answer within `[approval] timeout_seconds` (120 by default), and no way to ask all mean the
 call does not run, and Claude is told why. Claude Code's dialog can stay open longer than that:
-an answer given too late is refused, even a yes, and Claude has to ask again.
+an answer given too late is refused, even a yes, and Claude has to ask again; the audit log
+records it as `late_response`.
 
-A file change is checked against the path rules **after** you approve it, so you may be asked
-about a path (outside the workspace, say) that is then refused. Nothing is changed in that case.
+**A change that can only be refused is refused before you are asked.** The file tools check
+the path first, with the same rules the change applies: outside the workspace, `..`, an
+absolute path, a protected or credential-looking location, a file that already exists, a
+missing parent folder, a missing file to edit or move. You are asked only about a change that
+could succeed. That early check decides nothing: when you approve, the change is checked again
+on the folders it actually opens, so a path that is swapped for a link while the question is
+open is still refused. A whole number that may have been rounded on the way (below) is also
+refused before you are asked, as are input calls while the emergency stop is on.
 
 **The prompt is complete and exact.** Nothing in it is ever shortened: every path, the whole
 file content, both texts of an edit, every command argument, and all text to be typed are
@@ -259,9 +318,22 @@ macOS; see
   Desktop yet; `doctor` and the audit log (`client_elicitation`) show what it declared.
 - **Claude Code's own tools do not go through this server.** Its built-in Bash, Write, Edit,
   and Read tools are checked by [the Claude Code guard](#the-claude-code-guard)
-  instead, if it is installed; without it, only Claude Code's own permissions apply to them.
+  instead, if it is installed and its matcher covers them; otherwise only Claude Code's own
+  permissions apply to them. See [What this server controls](#what-this-server-controls).
 - Both clients also have their own "allow this tool?" prompts. Those are the client's, and
   are separate from, and in addition to, this server's approval.
+
+## What this server controls
+
+| Operation | Who checks it | Human approval |
+| --- | --- | --- |
+| Universal AI Tools' MCP tools (files, documents, screen, input, sandbox) | This server: workspace confinement, path and link rules, approval, audit log, emergency stop | Every call that changes something or acts on the screen, under the policies in the config file. Read-only file tools run without asking |
+| Claude Code's Write, Edit, MultiEdit, NotebookEdit, Read, and the other file tools | The guard hook, if installed and its matcher covers the tool; Claude Code's own permissions in any case | Claude Code's prompts, plus the guard's refusals and questions |
+| Claude Code's **Bash** | The guard **only if its matcher covers Bash**. With a matcher that leaves Bash out (as on the development Mac), **nothing from this project checks a command before it runs**: only Claude Code's own permission rules and prompts do. The `PostToolUse` hook still records it in the audit log afterwards | Only what Claude Code's own permission settings ask |
+| Other MCP servers, plugins, apps, and anything a command starts | Not this project | Whatever they do themselves |
+
+The server cannot confine Claude Code's own tools: they run in Claude Code's process with your
+rights. The guard can only add checks to them, and only for the tools its matcher names.
 
 ## The Claude Code guard
 
@@ -326,6 +398,27 @@ is still asked.
   other MCP servers do, is not checked (Universal AI Tools' own MCP tools have their own
   approvals).
 
+### A narrowed guard
+
+You can narrow the guard's `PreToolUse` matcher in `~/.claude/settings.json`, for example to
+`Write|Edit|MultiEdit|NotebookEdit|Read|Glob|Grep|NotebookRead|LS|PowerShell`, which leaves
+Bash out. Then Claude Code's Bash commands are **not** checked by the guard before they run:
+none of the "Ask you" rows above apply to them, including commands that drive the screen or
+keyboard. Only Claude Code's own permissions decide. Every other tool the matcher names is
+still checked, and `PostToolUse` (`*`) still records every call afterwards.
+
+`universal-ai-tools doctor` reads the matcher the way Claude Code does and reports:
+
+| State | `doctor` says |
+| --- | --- |
+| No guard hooks | `WARN ... not installed` |
+| Guard for every tool | `ok ... it sees every tool before it runs`, after a self-test |
+| Narrowed, all file-changing tools still covered | `WARN ... active but narrowed: its matcher leaves out Bash ...`, naming what is not checked, that only Claude Code's own rules apply to it, and whether it is still audited; the self-test does not send it a command. Nothing needs fixing if it was on purpose |
+| A file-changing tool left out, an event missing, or a different command, config, timeout, or failure rule | `FAIL`: the guard is broken, with what is wrong |
+
+`doctor` never changes the settings, and for a narrowed guard never tells you to run `setup`.
+`universal-ai-tools guard test` reports the same coverage.
+
 **The protected runtime.** The guard refuses changes to the code it runs, so it must not run
 from a checkout you develop in. `universal-ai-tools install` copies the package into a
 virtual environment at `~/.universal-ai-tools/runtime` (inside the protected state
@@ -335,8 +428,8 @@ differ.
 
 ```bash
 universal-ai-tools install          # create or update the runtime (shows the commands first)
-universal-ai-tools setup --clients code
-universal-ai-tools guard test       # run the installed hook on three sample calls
+universal-ai-tools setup --clients code   # first time only; installs the guard for every tool
+universal-ai-tools guard test       # run the installed hook on sample calls
 universal-ai-tools guard remove     # take the guard out of Claude Code's settings
 ```
 
@@ -408,9 +501,21 @@ processes. A record holds:
 | `target` | What it touched: the path (and for a search the pattern's *length*, never the pattern), the program, arguments and working directory, the window |
 | `arguments_sha256` | Digest of the canonical arguments: the call that was approved is the call that ran |
 | `permission`, `policy` | `allowed` (read-only) or `approval_required`, and `every_call` / `once_per_session` |
-| `approval` | Decision (`approved`, `denied`, `cancelled`, `timed_out`, `invalid`, `unavailable`, `too_large`) and channel. With Claude Code's dialog an answer after the time limit is a `refused` record with no decision, and a question that is never answered leaves only its `approval_requested` record |
-| `event`, `status` | `started`/`running`, `finished`/`succeeded`, `failed`, `cancelled`, `refused`, `approval_requested`/`waiting` |
+| `approval` | Decision (`approved`, `denied`, `cancelled`, `timed_out`, `invalid`, `unavailable`, `too_large`) and channel |
+| `reason` | Why the call ran or did not, on every `refused` record and every record of a call that needed approval: `approved`, `denied`, `timed_out`, `late_response` (answered after the time limit), `cancelled`, `emergency_stop` (input while stopped), `invalid_operation` (bad arguments or a path the rules refuse, before anyone was asked), `unknown_approval` (an answer to no open question, or to one about other arguments), `invalid_answer`, `unavailable` (no dialog could be shown), `too_large` |
+| `approval_id` | With Claude Code's dialog, names one question from `approval_requested` to the record that ends it, never the answer's secret nonce |
+| `event`, `status` | `started`/`running`, `finished`/`succeeded`, `failed`, `cancelled`, `refused`, `approval_requested`/`waiting`, `approval_ended`/`unanswered` |
 | `error`, `error_class` | A short safe message, and a fixed class: `not_found`, `policy_refused`, `protected_path`, `outside_workspace`, `link_refused`, `hard_link_refused`, `invalid_path`, `too_large`, `not_approved`, `invalid_arguments`, `unknown_tool`, ... |
+
+**Each approval question has one end.** With Claude Code's dialog, `approval_requested`
+(`expires_in_seconds`) is followed by exactly one record with its `approval_id`: `started`
+and `finished` (`approved`); `refused` (`denied`, `cancelled`, `late_response`,
+`unknown_approval`); or, if nobody answers, `approval_ended` with status `unanswered` and
+reason `timed_out`, written at the next call after the time limit, or `cancelled` when the
+server stops. A server that is killed instead of stopped leaves its open questions without
+an end. A late answer, even a yes, is refused as `late_response` and runs nothing. With the
+Mac dialog, the question and its answer are one call, recorded once. Records written before
+0.2.0 have no `reason` or `approval_id`; their other fields are unchanged.
 
 A consequential action is recorded durably *before* it runs; if that record cannot be written,
 the action is refused. Calls refused before they could run (unknown tool, invalid, missing or
@@ -942,15 +1047,19 @@ Developer; its MCP logs are in `~/Library/Logs/Claude`.
 
 | What you see | Why, and what to do |
 | --- | --- |
-| A change to the code or an update has no effect | The clients run the copy in `~/.universal-ai-tools/runtime`. Run `universal-ai-tools install`, then `/mcp` in Claude Code and reconnect. The version stays 0.1.0, so use `doctor` to compare the copies |
+| A change to the code or an update has no effect | The clients run the copy in `~/.universal-ai-tools/runtime`. Run `universal-ai-tools install`, then `/mcp` in Claude Code and reconnect. `doctor` says whether the runtime's code and dependency versions match the checkout and the lock |
+| `install` says the dependencies differ from the lock | A file could not be installed, or something else changed the runtime. Run `install` again; if it persists, delete `~/.universal-ai-tools/runtime` and run `install` |
+| `install` fails with a hash mismatch | A downloaded file is not the one the lock names. Do not work around it; check your network or proxy, and report it |
 | `list_windows` does not show an app | Only windows on the current macOS Space are visible. An app in full screen hides the others: leave full screen |
-| "this approval is no longer pending" | The answer came after `[approval] timeout_seconds`. Nothing ran; ask Claude to try again |
+| "this approval is no longer pending: the answer came after the time limit" | The answer came after `[approval] timeout_seconds`. Nothing ran; ask Claude to try again |
+| "this approval is no longer pending (it was answered, or was for a different call)" | The answer did not belong to an open question for this exact call. Nothing ran |
 | "input is stopped" | The emergency stop was used. Run `universal-ai-tools input resume` in your own terminal |
 | "the emergency stop hotkey ... is not active" | Its helper did not start, or another app holds Control+Option+Esc. Reconnect the server |
 | "no app with the identifier ... is installed" | `launch_app` opens only an installed app listed in `[input] launchable` |
 | A permission is missing | Grant it in System Settings to the app that runs Claude, then quit and reopen that app |
-| The last digits of a long number changed in a spreadsheet | Claude Code rounds whole numbers of more than about 15 digits before they reach the server. Ask for them as text |
-| `doctor` fails on the guard | The hook is missing or was changed. If you changed it on purpose (for example, to leave Bash out), do not run `setup`: it would put the full guard back |
+| "is a whole number beyond 9007199254740991" | Claude Code may have changed the number's last digits before sending it, and the server cannot tell. Ask for it as text (an ID, an account number) |
+| `doctor` warns that the guard is "active but narrowed" | Its matcher leaves out the tools it names, so the guard does not check them before they run. If that is what you chose, nothing needs fixing; do not run `setup`, which would widen it |
+| `doctor` fails on the guard | It is broken: an event is missing, a file-changing tool is left out, or the hook's command differs from this install. The message says which |
 
 ## Launching the server by hand
 
@@ -965,7 +1074,9 @@ universal-ai-tools          # or: python -I -m universal_ai_tools.server
 ## Development
 
 ```bash
-uv pip install -e ".[dev]"        # or: python -m pip install -e ".[dev]"
+uv sync --frozen                  # the locked versions, dev tools included (or, without uv:
+                                  # pip install --require-hashes --no-deps -r requirements/ci.txt,
+                                  # then pip install --no-deps --no-build-isolation --no-index -e .)
 python -m pytest                  # tests (includes real stdio subprocess round trips)
 python tests/mutation_check.py    # removes each safeguard in turn; each must fail a test
 python tests/mutation_check.py gate.py terminal.py   # only those files' mutants
@@ -1022,11 +1133,13 @@ docs/              architecture and threat model
 
 ## What is implemented and tested
 
-On macOS 26.6, Apple Silicon, APFS (2026-12-17): **2942 tests pass** (2 skipped: the Docker
-image is not there, and a case-sensitive-volume test); lint and strict type checks are
-clean; in the latest full mutation check (each safeguard removed in turn, 2026-12-17) the
-tests killed **538 of 538** mutants. One of them depends on the timing of a race, so another
-run may miss it (see [docs/architecture.md](docs/architecture.md)).
+On macOS 26.6, Apple Silicon, APFS (2026-12-26): **3007 tests pass** (2 skipped: Docker is
+not running, and a case-sensitive-volume test); lint and strict type checks are clean; in the
+latest full mutation check (each safeguard removed in turn, 2026-12-26) the tests killed
+**556 of 556** mutants. One of them depends on the timing of a race, so another run may miss
+it (see [docs/architecture.md](docs/architecture.md)). These numbers are from the
+development checkout; they have not yet been confirmed by CI, which has not run on this
+version.
 "Live" below means run on a real Mac, on the real screen.
 
 | Capability | State | Evidence |
@@ -1036,7 +1149,7 @@ run may miss it (see [docs/architecture.md](docs/architecture.md)).
 | `create_document` (Word, Excel, PowerPoint) | Implemented, tested | `test_document_writer.py`: every part typed and every relationship resolved, round trips through `read_document`, no formula ever written, refusals before approval; macOS `textutil` reads the `.docx`. **Live 2026-12-17**: all three formats created from Claude Code, read back, and shown by Quick Look; the `.docx` opened in TextEdit, which shows headings as plain text and numbered lists as bullets. **Not yet opened in Word, Excel, PowerPoint, Pages, Numbers, or Keynote**, so how Excel shows text such as `_x0041_` is unconfirmed |
 | `verify_files` | Implemented, tested | `test_verify_files.py`: missing, refused, linked, damaged, and binary files each reported, never as passed |
 | Multi-step workflows (`workflow-runner`) | Simulated steps in the suite; four run live | `test_workflows.py`: research to report, documents to spreadsheet, websites to document, fix and test a project, a resumed run, a denied approval, a retried recoverable failure; web pages, the browser, and Claude Code's Bash are stand-ins. **Live 2026-12-17** in Claude Code, following the skills' steps without the plugin installed: web research to a `.docx`, a web page to an `.xlsx` (WebFetch, **not a browser**), file changes with two failures recovered, and a TextEdit task |
-| Approval: client dialog (elicitation) | Implemented, tested | Both MCP generations with the SDK client; live: Claude Code (2.1.319, 2.1.332) headless cancels it, and the write is refused. **Live 2026-12-17**, interactive: approved calls ran, and a yes given after the time limit was refused. Pressing Deny there has not been observed |
+| Approval: client dialog (elicitation) | Implemented, tested | Both MCP generations with the SDK client; live: Claude Code (2.1.319, 2.1.332) headless cancels it, and the write is refused. **Live 2026-12-17**, interactive: approved calls ran, and a yes given after the time limit was refused. Pressing Deny there has not been observed. The refusal before the question, the reasons, and the question's end records (0.2.0.dev0) are tested with the SDK client and a fake clock, **not yet live** |
 | Approval: Mac dialog | Implemented, tested | **Live 2026-11-29**: each button pressed by its label through Accessibility: Don't Allow is read as no, Allow as yes; a person's click on Allow read as yes; the alert withdrawn on time-out counts as no |
 | Approval prompt shows the complete, exact request | Implemented, tested | `test_approval_integrity.py`. Not verified: that real clients display 200-line prompts in full |
 | No changes to the server's own code | Implemented, tested | `test_self_modification.py`: every file tool, every spelling (case, Unicode normalization, separators, symlinks, hard links) |
@@ -1050,10 +1163,32 @@ run may miss it (see [docs/architecture.md](docs/architecture.md)).
 | Grants, banner, stop hotkey | Implemented, tested | `test_grants.py`, `test_banner_ax.py`. **Live 2026-11-29**: a grant for TextEdit showed the banner; a physical Control+Option+Esc stopped input, ended the grant at once, and the next input was refused. **2026-12-17**: a 1-minute grant expired and the next input was asked again |
 | Emergency stop (Control+Option+Esc only) | Implemented, tested | Fake desktop: the hotkey stops all input and ends grants, also mid-typing; input is refused while the hotkey is not held; the mouse stops nothing. **Live 2026-11-29**: a physical press stopped input and ended a grant. **2026-12-17**: the press stopped two server processes at once, input and grant requests were refused without a question, and only `input resume` restored it. A press during typing is not tested live. The screen-corner and mouse-movement stops were removed at the user's request |
 | `run_in_sandbox` (Docker) | Implemented, tested | `test_sandbox.py`; Docker Desktop for Mac is found and fingerprinted. The real-container test was skipped (its image is not on the Mac): **no command has been run in a real container on macOS** |
-| `setup`, `doctor`, `config`, `audit` | Implemented, tested | Dry run on this Mac (finds Claude Desktop's config); `doctor` passes with a live MCP handshake |
+| `setup`, `doctor`, `config`, `audit` | Implemented, tested | Dry run on this Mac (finds Claude Desktop's config); `doctor` passes with a live MCP handshake. The guard's coverage verdicts are tested against fake settings; **2026-12-26**, the coverage check on this Mac's real (narrowed) settings, read only: Bash reported as not checked before it runs and still audited after |
+| Locked installs (`install`) | Implemented, tested | `test_install_lock.py`. **2026-12-26**, in throwaway home folders: a fresh install with no pip cache, and an upgrade of a copy of the installed 0.1.0 runtime (which had three packages off the lock) both ended with every package at its locked version (an independent `pip freeze` comparison, `pip check` clean), identical package sets, the server starting over stdio with 27 tools, and the full suite passing against a non-editable install made from `requirements/ci.txt`. **The installed runtime on this Mac has not been updated yet** |
 | Claude Code guard (hook) | Implemented, tested | `test_guard.py`, including the case and Unicode bypasses APFS allows. **Installed and live 2026-11-29**: `doctor` runs the installed hook; Claude Code asks before every command. The development Mac has since left Bash out of the hook by choice, so `doctor` reports the guard as changed there |
 | Claude Code end to end | Tested | Live: headless Claude Code 2.1.332 found TODOs in a scratch workspace; **2026-11-29**, an interactive Claude Code session on the installed server called `get_platform_info` and listed the workspace. No API key |
 | Claude Desktop end to end | **Not tested** | `setup` can register it (`--clients desktop`); not used on this Mac |
+
+## Known limitations
+
+- **Claude Code's Bash is outside this server.** Commands run in Claude Code's process. With
+  a guard that leaves Bash out, nothing from this project checks them before they run; see
+  [What this server controls](#what-this-server-controls).
+- **The plugin's own hook covers every tool**, Bash included (`plugin/hooks/hooks.json`,
+  matcher `*`). Installing the plugin adds that guard next to yours, so it would check Bash
+  again. Not yet reconciled; do not install the plugin if you keep Bash out on purpose.
+- **Long numbers.** A whole number beyond 9007199254740991 (2^53 - 1) in a spreadsheet is
+  refused, because a JavaScript client may have changed its digits and the server cannot
+  tell. Below that, digits arrive exactly; from 10^15 they are stored as text, because
+  Excel keeps 15 significant digits (Excel's documented limit; not checked in Excel here).
+  A decimal number is stored as the 64-bit value that arrived.
+- **Approval questions of a killed server** have no end record in the audit log.
+- **Not tested:** Claude Desktop; browser control through Claude in Chrome; opening the
+  documents in Word, Excel, PowerPoint, Pages, Numbers, or Keynote; the plugin's two agents;
+  a command in a real Docker container on macOS; pressing Deny in Claude Code's dialog.
+- **Reproducible installs** pin every Python package and its hashes, not pip itself or the
+  Python interpreter. Only macOS on Apple Silicon with Python 3.13 has been installed this
+  way; the lock also has Intel macOS wheels, untested.
 
 ## Not implemented yet
 

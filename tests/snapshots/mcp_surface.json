@@ -7,10 +7,10 @@
         "structured_content": {
           "name": "universal-ai-tools",
           "status": "operational",
-          "version": "0.1.0"
+          "version": "0.2.0.dev0"
         },
         "text": [
-          "{\n  \"name\": \"universal-ai-tools\",\n  \"version\": \"0.1.0\",\n  \"status\": \"operational\"\n}"
+          "{\n  \"name\": \"universal-ai-tools\",\n  \"version\": \"0.2.0.dev0\",\n  \"status\": \"operational\"\n}"
         ],
         "tool": "get_platform_info"
       },
@@ -22,10 +22,10 @@
         "structured_content": {
           "name": "universal-ai-tools",
           "status": "operational",
-          "version": "0.1.0"
+          "version": "0.2.0.dev0"
         },
         "text": [
-          "{\n  \"name\": \"universal-ai-tools\",\n  \"version\": \"0.1.0\",\n  \"status\": \"operational\"\n}"
+          "{\n  \"name\": \"universal-ai-tools\",\n  \"version\": \"0.2.0.dev0\",\n  \"status\": \"operational\"\n}"
         ],
         "tool": "get_platform_info"
       },
@@ -883,7 +883,7 @@
       "icons": null,
       "name": "universal-ai-tools",
       "title": "Universal AI Tools",
-      "version": "0.1.0",
+      "version": "0.2.0.dev0",
       "websiteUrl": null
     },
     "tools": [
@@ -1389,10 +1389,10 @@
         "structured_content": {
           "name": "universal-ai-tools",
           "status": "operational",
-          "version": "0.1.0"
+          "version": "0.2.0.dev0"
         },
         "text": [
-          "{\n  \"name\": \"universal-ai-tools\",\n  \"version\": \"0.1.0\",\n  \"status\": \"operational\"\n}"
+          "{\n  \"name\": \"universal-ai-tools\",\n  \"version\": \"0.2.0.dev0\",\n  \"status\": \"operational\"\n}"
         ],
         "tool": "get_platform_info"
       },
@@ -1404,10 +1404,10 @@
         "structured_content": {
           "name": "universal-ai-tools",
           "status": "operational",
-          "version": "0.1.0"
+          "version": "0.2.0.dev0"
         },
         "text": [
-          "{\n  \"name\": \"universal-ai-tools\",\n  \"version\": \"0.1.0\",\n  \"status\": \"operational\"\n}"
+          "{\n  \"name\": \"universal-ai-tools\",\n  \"version\": \"0.2.0.dev0\",\n  \"status\": \"operational\"\n}"
         ],
         "tool": "get_platform_info"
       },
@@ -2458,7 +2458,7 @@
       "icons": null,
       "name": "universal-ai-tools",
       "title": "Universal AI Tools",
-      "version": "0.1.0",
+      "version": "0.2.0.dev0",
       "websiteUrl": null
     },
     "tools": [
@@ -3130,7 +3130,7 @@
       "icons": null,
       "name": "universal-ai-tools",
       "title": "Universal AI Tools",
-      "version": "0.1.0",
+      "version": "0.2.0.dev0",
       "websiteUrl": null
     },
     "tools": [
