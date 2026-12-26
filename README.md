@@ -73,7 +73,7 @@ administrator password: `uv python install 3.13`.
 uv sync --frozen --no-dev            # or, without uv:
 #   python3.13 -m venv .venv
 #   .venv/bin/python -m pip install --require-hashes --no-deps -r requirements/runtime.txt
-#   .venv/bin/python -m pip install --no-deps --no-build-isolation --no-index -e .
+#   .venv/bin/python -m pip install --no-deps --no-build-isolation --no-index .
 source .venv/bin/activate
 
 # 1b. Install the protected copy that the clients and the guard run
@@ -1076,7 +1076,8 @@ universal-ai-tools          # or: python -I -m universal_ai_tools.server
 ```bash
 uv sync --frozen                  # the locked versions, dev tools included (or, without uv:
                                   # pip install --require-hashes --no-deps -r requirements/ci.txt,
-                                  # then pip install --no-deps --no-build-isolation --no-index -e .)
+                                  # then pip install --no-deps --no-build-isolation --no-index .,
+                                  # which is not editable: run it again after each change)
 python -m pytest                  # tests (includes real stdio subprocess round trips)
 python tests/mutation_check.py    # removes each safeguard in turn; each must fail a test
 python tests/mutation_check.py gate.py terminal.py   # only those files' mutants

@@ -127,3 +127,12 @@ def test_installed_dependencies_are_compared_with_the_lock(tmp_path: Path) -> No
     wrong, extra = clients.dependency_differences(drifted, requirements)
     assert wrong == ["httpx2 2.16.2 (locked 2.17.0)", "typing-extensions missing (locked 4.16.0)"]
     assert extra == ["left-over 1.0"]
+
+
+def test_offline_builds_are_never_editable() -> None:
+    # An editable build needs the `editables` package, which the lock does not hold, so an
+    # offline (--no-build-isolation --no-index) `pip install -e .` fails: it broke CI once.
+    for path in (ROOT / ".github" / "workflows" / "tests.yml", ROOT / "README.md"):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if "--no-build-isolation" in line:
+                assert not re.search(r"\s-e\s", line), f"{path.name}: {line.strip()}"

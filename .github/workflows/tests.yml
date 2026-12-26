@@ -37,8 +37,9 @@ jobs:
           # Exactly the versions and hashes in uv.lock (exported to requirements/ci.txt):
           # nothing is resolved or upgraded, so CI tests what install puts in the runtime.
           # No model provider SDKs: the package never calls a model API.
+          # Not editable: an editable build needs `editables`, which is not locked.
           python -m pip install --require-hashes --no-deps -r requirements/ci.txt
-          python -m pip install --no-deps --no-build-isolation --no-index -e .
+          python -m pip install --no-deps --no-build-isolation --no-index .
 
       - name: Lint
         run: |
