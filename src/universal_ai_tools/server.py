@@ -165,6 +165,10 @@ class _Server(MCPServer):
         self._gate = gate
         self._strict = strict
 
+    @property
+    def gate(self) -> Gate:
+        return self._gate
+
     async def call_tool(
         self, name: str, arguments: dict[str, Any], context: Context[Any, Any] | None = None
     ) -> CallToolResult | InputRequiredResult:
@@ -416,7 +420,13 @@ def main() -> None:
             "Write tools are %s",
             "ENABLED (write_file)" if service.app.enable_write_tools else "disabled",
         )
-    create_server(service).run(transport="stdio")
+    server = create_server(service)
+    try:
+        server.run(transport="stdio")
+    finally:
+        # Questions nobody can answer now get their end in the audit log.
+        if isinstance(server, _Server):
+            server.gate.expire_pending(stopping=True)
     logger.info("%s stopped", APP_NAME)
 
 

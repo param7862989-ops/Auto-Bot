@@ -55,7 +55,7 @@ from universal_ai_tools.filesystem import (
     SearchFilesResult,
     WriteFileResult,
 )
-from universal_ai_tools.policy import escape_line
+from universal_ai_tools.policy import Operation, escape_line
 from universal_ai_tools.trusted import TrustedPaths
 from universal_ai_tools.workspace import Workspace, runtime_trusted_paths
 
@@ -124,6 +124,9 @@ class ImageOutput(BaseModel):
 class ToolCallError(Exception):
     """A refused tool call. The message is safe to show to the caller."""
 
+    audit_reason = "invalid_operation"
+    """The audit log's ``reason`` when this refuses a call before it runs."""
+
 
 class UnknownToolError(ToolCallError):
     """No tool with the requested name is registered."""
@@ -166,6 +169,11 @@ class ToolSpec[InputT: BaseModel, OutputT: BaseModel]:
     always_ask: bool = False
     """A fresh approval for every call, whatever the capability's policy and any grant: for
     the tool that requests a grant."""
+    precheck: Callable[[InputT], object] | None = None
+    """Refuses, before the human is asked, a call that would only be refused after approval
+    (a path outside the workspace, a file that already exists). It raises the error the
+    handler would raise. It decides nothing: the handler checks everything again when it
+    runs, and a precheck that fails unexpectedly lets the question be asked as before."""
     ask_each_time: Callable[[InputT], bool] | None = None
     """For input tools: whether this particular call needs its own approval even under
     ``once_per_session`` (a consequential action in a sensitive app,
@@ -711,6 +719,9 @@ def _write_spec(
         risk=ToolRisk.CREATE,
         capability="filesystem",
         describe=describe,
+        precheck=lambda a: workspace.check_change(
+            a.path, Operation.CREATE, exists=False, new_file=True
+        ),
         operation="create_file",
         annotations=ToolAnnotations(
             title="Create new file",

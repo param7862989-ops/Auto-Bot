@@ -1463,6 +1463,9 @@ def spec(workspace: Workspace) -> ToolSpec[Any, Any]:
         risk=ToolRisk.CREATE,
         capability="filesystem",
         describe=describe,
+        precheck=lambda a: workspace.check_change(
+            a.path, Operation.CREATE, exists=False, new_file=True
+        ),
         operation="create_document",
         annotations=ToolAnnotations(
             title="Create document",

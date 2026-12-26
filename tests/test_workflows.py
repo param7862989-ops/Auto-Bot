@@ -434,7 +434,7 @@ async def test_a_resumed_workflow_does_not_redo_a_finished_step(root: Path, tmp_
     assert second.status["build comparison"] == "completed"
     assert second.evidence["build comparison"].startswith("already done: verify_files")
     assert second.calls.count("create_document") == 1  # only the deliberate blind repeat
-    assert resumed.approvals("create_document") == 1  # that repeat was asked, then refused
+    assert resumed.approvals("create_document") == 0  # that repeat was refused, never asked
     assert (root / "out" / "quotes.xlsx").read_bytes() == made
 
 

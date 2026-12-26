@@ -216,6 +216,8 @@ async def test_silence_is_no(workspace: Path, tmp_path: Path) -> None:
     assert result.is_error is True
     assert "no answer came in time" in text(result)
     assert not (workspace / "docs" / "new.txt").exists()
+    [refused] = audit_events(tmp_path)
+    assert (refused["event"], refused["reason"]) == ("refused", "timed_out")
 
 
 # Session grants

@@ -283,6 +283,7 @@ async def test_nothing_is_asked_while_input_is_stopped(
     assert fake_desktop.sent == []
     [refused] = records(state, "refused")
     assert refused["tool"] == "type_text"
+    assert refused["reason"] == "emergency_stop"
     assert SECRET not in (state / "audit.jsonl").read_text(encoding="utf-8")
 
 

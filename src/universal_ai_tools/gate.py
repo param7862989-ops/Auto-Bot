@@ -132,6 +132,30 @@ _DECISION_WORDS = {
 class NotApprovedError(ToolCallError):
     """The human did not approve the call, so it did not run."""
 
+    def __init__(self, message: str, reason: str) -> None:
+        super().__init__(message)
+        self.audit_reason = reason
+
+
+class _ApprovalAnswerError(ToolCallError):
+    def __init__(self, message: str, approval_id: str = "") -> None:
+        super().__init__(message)
+        self.approval_id = approval_id
+        """The question it answered, if this server asked one."""
+
+
+class LateApprovalError(_ApprovalAnswerError):
+    """An answer to an approval question that had already expired. It approves nothing."""
+
+    audit_reason = "late_response"
+
+
+class UnknownApprovalError(_ApprovalAnswerError):
+    """An answer to no question this server is waiting for (answered already, for another
+    call, or made up), or to a question about other arguments. It approves nothing."""
+
+    audit_reason = "unknown_approval"
+
 
 class ArgumentsChangedError(ToolCallError):
     """The arguments about to run are not the ones that were approved."""
@@ -161,13 +185,31 @@ def error_class(exc: BaseException) -> str:
     return "internal_error"
 
 
-@dataclass(frozen=True)
+# The audit log's ``reason`` for each approval decision.
+REASONS = {
+    ApprovalDecision.APPROVED: "approved",
+    ApprovalDecision.DENIED: "denied",
+    ApprovalDecision.TIMED_OUT: "timed_out",
+    ApprovalDecision.CANCELLED: "cancelled",
+    ApprovalDecision.INVALID: "invalid_answer",
+    ApprovalDecision.UNAVAILABLE: "unavailable",
+    ApprovalDecision.TOO_LARGE: "too_large",
+}
+# Expired questions remembered, so that a late answer is told apart from a made-up one.
+MAX_EXPIRED_APPROVALS = 256
+
+
+@dataclass
 class _Pending:
     tool: str
     digest: str
     canonical: str
     expires: float
     request: ApprovalRequest
+    approval_id: str
+    """Names the question in the audit log, which never holds the nonce."""
+    record: Mapping[str, object]
+    """The ``approval_requested`` record, for the record that ends it."""
 
 
 @dataclass(frozen=True)
@@ -177,6 +219,7 @@ class _Outcome:
     canonical: str
     """The arguments the decision is about, in canonical form."""
     reason: str = ""
+    approval_id: str = ""
 
 
 class Gate:
@@ -203,6 +246,7 @@ class Gate:
         self.session_id = secrets.token_hex(6)
         self._grants: dict[str, float] = {}
         self._pending: dict[str, _Pending] = {}
+        self._expired: dict[str, str] = {}
         self._approval_lock = anyio.Lock()
 
     @property
@@ -238,6 +282,7 @@ class Gate:
                 approved, or it cannot be audited.
             WorkspaceError: Raised by a filesystem handler for a refused or failed request.
         """
+        self.expire_pending()
         record = self._new_record(name, ctx)
         try:
             spec = self._registry.get(name)
@@ -258,11 +303,18 @@ class Gate:
             # A consequential action in a sensitive app: no session approval covers it.
             policy = "every_call"
         record["permission"] = "approval_required" if policy is not None else "allowed"
+        try:
+            # Before anyone is asked: a call that can only be refused is refused now.
+            self._precheck(spec, validated)
+        except (ToolCallError, WorkspaceError) as exc:
+            self._refused(record, exc)
+            raise
         grant_id = self._grant_for(spec, validated) if policy is not None else None
         if grant_id is not None:
             # The user approved a grant for this program and tool (``desktop/grants.py``).
             record["policy"] = policy
             record["approval"] = {"decision": "approved", "channel": "grant", "grant": grant_id}
+            record["reason"] = "approved"
         elif policy is not None:
             record["policy"] = policy
             if description is None:  # ToolSpec requires it for every risk but READ_ONLY
@@ -281,25 +333,39 @@ class Gate:
             try:
                 outcome = await self._approve(spec, policy, request, canonical, ctx)
             except ToolCallError as exc:
+                if isinstance(exc, _ApprovalAnswerError) and exc.approval_id:
+                    record["approval_id"] = exc.approval_id
                 self._refused(record, exc)
                 raise
             if isinstance(outcome, InputRequiredResult):
-                if not self._audit.try_record(
-                    "approval_requested", {**record, "channel": "client", "status": "waiting"}
-                ):
+                pending = self._pending[json.loads(outcome.request_state or "{}")["approval"]]
+                requested = {
+                    **record,
+                    "channel": "client",
+                    "status": "waiting",
+                    "approval_id": pending.approval_id,
+                    "expires_in_seconds": self._service.approval.timeout_seconds,
+                }
+                pending.record = requested
+                if not self._audit.try_record("approval_requested", requested):
                     raise ToolCallError(
                         f"'{spec.name}' did not run because the audit log cannot be written"
                     )
                 return outcome
+            if outcome.approval_id:
+                record["approval_id"] = outcome.approval_id
             record["approval"] = {"decision": outcome.decision.value, "channel": outcome.channel}
+            reason = REASONS.get(outcome.decision, outcome.decision.value)
             if outcome.decision is not ApprovalDecision.APPROVED:
                 words = _DECISION_WORDS.get(outcome.decision, outcome.decision.value)
                 refusal = NotApprovedError(
                     f"'{spec.name}' did not run because it was not approved: {words}"
-                    + (f" ({outcome.reason})" if outcome.reason else "")
+                    + (f" ({outcome.reason})" if outcome.reason else ""),
+                    reason,
                 )
                 self._refused(record, refusal)
                 raise refusal
+            record["reason"] = reason
             canonical = outcome.canonical
 
         # What runs is a new copy of the canonical form that was described and approved,
@@ -336,6 +402,18 @@ class Gate:
         raise ToolCallError(
             f"'{spec.name}' result withheld because the audit log cannot be written"
         )
+
+    @staticmethod
+    def _precheck(spec: ToolSpec[Any, Any], validated: BaseModel) -> None:
+        if spec.precheck is None:
+            return
+        try:
+            spec.precheck(validated)
+        except (ToolCallError, WorkspaceError):
+            raise
+        except Exception:
+            # Never a reason to run: the handler checks again after approval.
+            logger.exception("the early check of '%s' failed; asking as usual", spec.name)
 
     @staticmethod
     def _ask_each_time(spec: ToolSpec[Any, Any], validated: BaseModel) -> bool:
@@ -419,10 +497,35 @@ class Gate:
             {
                 **record,
                 "status": "refused",
+                "reason": getattr(exc, "audit_reason", "invalid_operation"),
                 "error": _safe_error(exc),
                 "error_class": error_class(exc),
             },
         )
+
+    def expire_pending(self, *, stopping: bool = False) -> None:
+        """End every approval question that can no longer be answered, in the audit log:
+        those past their time limit (``timed_out``), and with ``stopping`` (the server is
+        shutting down) all that are still open (``cancelled``). A later answer to one is
+        refused as ``late_response``."""
+        now = self._clock()
+        for nonce, pending in list(self._pending.items()):
+            if pending.expires > now and not stopping:
+                continue
+            del self._pending[nonce]
+            self._expired[nonce] = pending.approval_id
+            timed_out = pending.expires <= now
+            self._audit.try_record(
+                "approval_ended",
+                {
+                    **pending.record,
+                    "status": "unanswered",
+                    "reason": "timed_out" if timed_out else "cancelled",
+                    **({} if timed_out else {"error": "the server stopped while it waited"}),
+                },
+            )
+        while len(self._expired) > MAX_EXPIRED_APPROVALS:
+            del self._expired[next(iter(self._expired))]
 
     async def _approve(
         self,
@@ -443,7 +546,9 @@ class Gate:
             decision = decision_from_responses(
                 ctx.input_responses if ctx is not None else None, APPROVAL_KEY
             )
-            outcome = _Outcome(decision, "client", pending.canonical)
+            outcome = _Outcome(
+                decision, "client", pending.canonical, approval_id=pending.approval_id
+            )
         else:
             channel = self._channel(ctx)
             if isinstance(channel, UnavailableChannel):
@@ -482,13 +587,19 @@ class Gate:
     ) -> InputRequiredResult:
         from mcp.server.elicitation import render_elicitation_schema
 
+        self.expire_pending()
         now = self._clock()
-        self._pending = {k: v for k, v in self._pending.items() if v.expires > now}
         if len(self._pending) >= MAX_PENDING_APPROVALS:
             raise ToolCallError("too many approval requests are waiting; answer them first")
         nonce = secrets.token_urlsafe(16)
         self._pending[nonce] = _Pending(
-            tool, digest, canonical, now + self._service.approval.timeout_seconds, request
+            tool,
+            digest,
+            canonical,
+            now + self._service.approval.timeout_seconds,
+            request,
+            approval_id=secrets.token_hex(6),
+            record={},
         )
         return InputRequiredResult(
             input_requests={
@@ -507,16 +618,23 @@ class Gate:
             nonce = json.loads(state).get("approval")
         except (ValueError, AttributeError):
             nonce = None
-        pending = self._pending.pop(nonce, None) if isinstance(nonce, str) else None
-        if (
-            pending is None
-            or pending.expires <= self._clock()
-            or pending.tool != tool
-            or pending.digest != digest
-        ):
-            raise ToolCallError(
-                "this approval is no longer pending (it was answered, expired, or was for a "
-                "different call); call the tool again"
+        if not isinstance(nonce, str):
+            nonce = ""
+        self.expire_pending()  # one past its time limit is ended first, as timed_out
+        pending = self._pending.pop(nonce, None)
+        if pending is None and nonce in self._expired:
+            raise LateApprovalError(
+                "this approval is no longer pending: the answer came after the time limit "
+                f"({self._service.approval.timeout_seconds:g} s), so nothing ran; call the "
+                "tool again",
+                self._expired[nonce],
+            )
+        if pending is None or pending.tool != tool or pending.digest != digest:
+            # A mismatched answer uses the question up: it cannot be answered again.
+            raise UnknownApprovalError(
+                "this approval is no longer pending (it was answered, or was for a different "
+                "call); call the tool again",
+                pending.approval_id if pending is not None else "",
             )
         return pending
 

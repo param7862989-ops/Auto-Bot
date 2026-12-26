@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from universal_ai_tools.approval import ExactPath, ExactText
 from universal_ai_tools.filesystem import FilesystemLimits
+from universal_ai_tools.policy import Operation
 from universal_ai_tools.tools import STRICT_INPUT, ActionDescription, ToolRisk, ToolSpec
 from universal_ai_tools.workspace import PathNotFoundError, Workspace, WorkspaceError
 
@@ -272,6 +273,7 @@ def specs(workspace: Workspace, limits: FilesystemLimits) -> list[ToolSpec[Any, 
             annotations=_changing("Edit file", destructive=True),
             capability="filesystem",
             describe=describe_edit,
+            precheck=lambda a: workspace.check_change(a.path, Operation.MODIFY, exists=True),
             operation="edit",
         ),
         ToolSpec(
@@ -289,6 +291,7 @@ def specs(workspace: Workspace, limits: FilesystemLimits) -> list[ToolSpec[Any, 
             annotations=_changing("Create directory", destructive=False),
             capability="filesystem",
             describe=describe_mkdir,
+            precheck=lambda a: workspace.check_change(a.path, Operation.CREATE, exists=False),
             operation="create_directory",
         ),
         ToolSpec(
@@ -308,6 +311,10 @@ def specs(workspace: Workspace, limits: FilesystemLimits) -> list[ToolSpec[Any, 
             annotations=_changing("Move or rename", destructive=True),
             capability="filesystem",
             describe=describe_move,
+            precheck=lambda a: (
+                workspace.check_change(a.source, Operation.MODIFY, exists=True, moving=True),
+                workspace.check_change(a.destination, Operation.CREATE, exists=False),
+            ),
             operation="move",
         ),
     ]

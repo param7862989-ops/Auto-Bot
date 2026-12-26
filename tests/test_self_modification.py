@@ -145,7 +145,7 @@ async def test_no_tool_changes_trusted_code_even_when_approved(
 ) -> None:
     config = service(tmp_path / "state", repo, {"filesystem": {"write": True}})
     before = snapshot(repo)
-    dialog = Dialog("yes")  # the human approves: the server must still refuse
+    dialog = Dialog("yes")  # the human would approve: the server must still refuse
     server = create_server(config, trusted=trusted_for(repo), **dialog_server_kwargs(dialog))
 
     async with Client(server) as client:
@@ -155,10 +155,12 @@ async def test_no_tool_changes_trusted_code_even_when_approved(
     assert result.is_error is True, message
     assert "never modifies" in message
     assert snapshot(repo) == before
-    finished = [
-        r for r in read_records(tmp_path / "state" / "audit.jsonl") if r["event"] == "finished"
-    ]
-    assert finished[-1]["error_class"] == "protected_path"
+    # Refused before the human was asked: nothing to approve, nothing started.
+    found = read_records(tmp_path / "state" / "audit.jsonl")
+    assert found[-1]["event"] == "refused"
+    assert found[-1]["error_class"] == "protected_path"
+    assert not any(r["event"] == "started" for r in found)
+    assert dialog.asked == []
 
 
 @pytest.mark.anyio

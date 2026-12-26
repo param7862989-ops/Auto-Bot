@@ -233,6 +233,57 @@ class Workspace:
             raise LinkRefusedError(f"refusing to follow symlink: '{relative}'")
         return ResolvedPath(tuple(parts), self._root.joinpath(*parts), st)
 
+    def check_change(
+        self,
+        raw: str,
+        operation: Operation,
+        *,
+        exists: bool,
+        moving: bool = False,
+        new_file: bool = False,
+    ) -> str:
+        """Refuse, before anyone is asked to approve it, a change that cannot succeed.
+
+        The path rules the change itself applies (syntax, the policy, protected locations,
+        files Claude Code runs), then the path as it is now: with ``exists``, it must be
+        there and not be a link; otherwise nothing may be there, and its parent must be a
+        real directory. This changes nothing and allows nothing: the change checks all of it
+        again, through the directories it opens, when it runs, so a path that changes in
+        between is still refused then.
+
+        Returns:
+            The workspace-relative path.
+
+        Raises:
+            WorkspaceError: The refusal the change would end with.
+        """
+        parts = _split_relative(raw)
+        if new_file and (not parts or raw.replace("\\", "/").rsplit("/", 1)[-1] in ("", ".")):
+            raise WorkspaceError("path must name a file, not a directory")
+        if not parts:
+            raise WorkspaceError("path must name a file or directory, not the workspace root")
+        relative = "/".join(parts)
+        _enforce(parts, operation, relative)
+        self._require_unprotected(self._lexical(parts), relative, moving=moving)
+        self._require_runs_nothing(parts, relative)
+        if exists:
+            self.resolve(relative, operation=operation)
+            return relative
+        parent = "/".join(parts[:-1]) or "."
+        try:
+            found = self.resolve(parent)
+        except PathNotFoundError:
+            raise WorkspaceError(f"parent directory does not exist: '{parent}'") from None
+        if not found.is_dir:
+            raise WorkspaceError(f"parent directory does not exist: '{parent}'")
+        try:
+            self.resolve(relative, operation=operation)
+        except PathNotFoundError:
+            return relative
+        except LinkRefusedError:
+            pass  # a link is something that exists
+        raise WorkspaceError(f"already exists: '{relative}'")
+
     def scan_directory(self, directory: ResolvedPath) -> list[ResolvedPath]:
         """Return the entries of ``directory``, sorted by name, without following links.
 

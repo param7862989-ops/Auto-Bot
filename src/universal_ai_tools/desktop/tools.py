@@ -80,7 +80,7 @@ from universal_ai_tools.desktop.sensitive import (
     is_sensitive,
 )
 from universal_ai_tools.desktop.stop import EmergencyStop, stop_file
-from universal_ai_tools.policy import escape_line, escape_text
+from universal_ai_tools.policy import Operation, escape_line, escape_text
 from universal_ai_tools.settings import ServiceConfig
 from universal_ai_tools.tools import (
     STRICT_INPUT,
@@ -192,6 +192,12 @@ _ALIASES = {
 
 class InputRefused(ToolCallError):
     """Input was refused before anything was sent."""
+
+
+class InputStopped(InputRefused):
+    """Input was refused because the emergency stop is on."""
+
+    audit_reason = "emergency_stop"
 
 
 @dataclass(frozen=True)
@@ -714,7 +720,7 @@ class Desktop:
         self._audit.try_record(
             "input_refused", {"reason": reason, "tool": tool, "window_id": window_id}
         )
-        raise InputRefused(self.stop.message())
+        raise InputStopped(self.stop.message())
 
     def banner_text(self) -> str | None:
         """What the on-screen banner says: shown only while a grant is active."""
@@ -917,6 +923,13 @@ class Desktop:
             accepts_input=reason is None,
             refusal=reason,
         )
+
+    def check_screenshot_path(self, arguments: SaveScreenshotInput) -> None:
+        """Refuse, before the user is asked, a file the screenshot could not be saved to."""
+        if self._workspace is not None:
+            self._workspace.check_change(
+                arguments.path, Operation.CREATE, exists=False, new_file=True
+            )
 
     def save_screenshot(self, arguments: SaveScreenshotInput) -> SaveScreenshotResult:
         """A full-resolution screenshot, written as a new PNG file in the workspace."""
@@ -1885,6 +1898,7 @@ def _save_screenshot_spec(desktop: Desktop) -> ToolSpec[Any, Any]:
             details=(("File", ExactPath(a.path)),),
             audit={"path": a.path, "window_id": a.window_id},
         ),
+        precheck=desktop.check_screenshot_path,
         operation="save_screenshot",
     )
 

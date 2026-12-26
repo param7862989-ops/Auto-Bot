@@ -193,15 +193,19 @@ async def test_denied_and_cancelled_approvals_are_recorded(
 
 @pytest.mark.anyio
 async def test_a_policy_refusal_of_a_write_is_recorded(workspace: Path, tmp_path: Path) -> None:
-    server = create_server(config(tmp_path, workspace), **dialog_server_kwargs(Dialog("yes")))
+    dialog = Dialog("yes")
+    server = create_server(config(tmp_path, workspace), **dialog_server_kwargs(dialog))
 
     async with Client(server) as client:
         result = await client.call_tool("write_file", {"path": "docs/.env.local", "content": "x"})
 
     assert result.is_error is True
-    finished = records(tmp_path)[-1]
-    assert finished["status"] == "failed"
-    assert finished["error_class"] == "policy_refused"
+    refused = records(tmp_path)[-1]
+    assert refused["event"] == "refused"
+    assert refused["status"] == "refused"
+    assert refused["error_class"] == "policy_refused"
+    assert refused["permission"] == "approval_required"  # it would have been asked
+    assert dialog.asked == []  # but it was refused first
 
 
 @pytest.mark.anyio
