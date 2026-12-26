@@ -33,7 +33,8 @@ files are never overwritten: a new version gets a new name.
    section with the URLs, in the document itself).
 3. Produce the file: `create_document` for .docx, .xlsx, .pptx; `write_file` for text.
    - Spreadsheets: one header row, one row per item, one column per field; numbers as
-     numbers, but IDs and whole numbers of more than 15 digits as text. A sheet that lists
+     numbers, but IDs and whole numbers of more than 15 digits as text (the server refuses
+     a whole number beyond 9007199254740991, whose digits may have changed). A sheet that lists
      items left out, and why, when some could not be used.
    - Decks: one idea per slide, at most about six bullets, a title slide first.
    - CSV of text from the web or other files: a cell starting with = + - or @ can run as

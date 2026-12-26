@@ -185,3 +185,30 @@ async def test_an_early_check_that_breaks_still_asks(
     assert result.is_error is True
     assert len(dialog.asked) == 1  # never a reason to run without asking
     assert not (workspace / "docs" / "new.txt").exists()
+
+
+@pytest.mark.anyio
+async def test_a_long_whole_number_is_refused_unasked_and_the_same_digits_as_text_are_kept(
+    workspace: Path, tmp_path: Path
+) -> None:
+    import zipfile
+
+    dialog = Dialog("yes")
+    sheet = {"name": "IDs", "rows": [["id"], [12345678901234567890]]}
+    as_text = {"name": "IDs", "rows": [["id"], ["12345678901234567890"]]}
+
+    async with Client(_server(tmp_path, workspace, dialog)) as client:
+        number = await client.call_tool(
+            "create_document", {"path": "docs/ids.xlsx", "sheets": [sheet]}
+        )
+        assert dialog.asked == []
+        text = await client.call_tool(
+            "create_document", {"path": "docs/ids.xlsx", "sheets": [as_text]}
+        )
+
+    assert number.is_error is True
+    assert "send it as text" in _text(number)
+    assert text.is_error is False, _text(text)
+    assert len(dialog.asked) == 1
+    with zipfile.ZipFile(workspace / "docs" / "ids.xlsx") as made:
+        assert ">12345678901234567890</t>" in made.read("xl/sharedStrings.xml").decode()

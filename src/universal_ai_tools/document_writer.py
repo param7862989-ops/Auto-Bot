@@ -64,6 +64,11 @@ MAX_TABLE_COLUMNS = 63  # Word's own limit
 # Excel keeps 15 significant digits; a longer whole number (an ID, a phone number) is stored
 # as text so that no digit is lost.
 MAX_EXACT_INTEGER = 10**15
+# The largest whole number every JSON client keeps exactly. Claude Code parses arguments in
+# JavaScript, where a number is a double: a larger one may arrive with other last digits
+# (12345678901234567890 arrives as 12345678901234567000), and nothing here can tell. Such a
+# number is refused, never written as if its digits were the original ones.
+MAX_TRANSMITTED_INTEGER = 2**53 - 1
 
 _KINDS: dict[DocumentFormat, str] = {
     "docx": "Word document",
@@ -96,7 +101,8 @@ class SheetInput(BaseModel):
             description="Rows of cell values, top to bottom: text, numbers, true/false, or "
             "null for an empty cell. Text is always stored as text, never as a formula. Send a "
             "whole number of more than 15 digits (an ID, an account number) as text: as a "
-            "number, its last digits can change before it gets here.",
+            "number, its last digits can change before it gets here. A whole number beyond "
+            f"{MAX_TRANSMITTED_INTEGER} is refused.",
         ),
     ]
     header: Annotated[
@@ -260,6 +266,17 @@ def _check_sheet(sheet: SheetInput, index: int, sheets: Sequence[SheetInput]) ->
         for column, value in enumerate(row):
             if isinstance(value, str):
                 _xml_safe(value, f"{where}.rows[{row_number}][{column}]")
+            elif (
+                isinstance(value, int)
+                and not isinstance(value, bool)
+                and abs(value) > MAX_TRANSMITTED_INTEGER
+            ):
+                raise ValueError(
+                    f"{where}.rows[{row_number}][{column}] is a whole number beyond "
+                    f"{MAX_TRANSMITTED_INTEGER}: a client such as Claude Code may already have "
+                    "changed its last digits, and the server cannot tell; send it as text "
+                    "(in quotes) to keep its digits"
+                )
             elif isinstance(value, float) and not math.isfinite(value):
                 raise ValueError(
                     f"{where}.rows[{row_number}][{column}] is not a finite number; write it as text"

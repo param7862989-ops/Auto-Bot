@@ -275,7 +275,7 @@ SHEETS: list[dict[str, Any]] = [
             ["Vendor", "Price", "In stock", "Note"],
             ["Acme", 12.5, True, '=HYPERLINK("http://evil.example","click")'],
             ["Bolt", 3, False, None],
-            ["Crate", 12345678901234567, None, "line one\nline two"],
+            ["Crate", 9007199254740991, None, "line one\nline two"],
             ["Dyne", -0.25, None, "x" * 80],
         ],
     },
@@ -296,7 +296,7 @@ def test_rows_become_a_workbook_that_reads_back() -> None:
         "1\tVendor\tPrice\tIn stock\tNote",
         '2\tAcme\t12.5\tTRUE\t=HYPERLINK("http://evil.example","click")',
         "3\tBolt\t3\tFALSE",
-        "4\tCrate\t12345678901234567\t\tline one line two",
+        "4\tCrate\t9007199254740991\t\tline one line two",
         f"5\tDyne\t-0.25\t\t{'x' * 80}",
     ]
 
@@ -316,7 +316,38 @@ def test_cells_keep_their_types_and_text_is_never_a_formula() -> None:
     assert '<c r="D3"' not in sheet  # null: no cell
     # A whole number Excel would round is kept as text, digit for digit.
     assert '<c r="B4" t="s">' in sheet
-    assert "12345678901234567" in strings
+    assert "9007199254740991" in strings
+
+
+@pytest.mark.parametrize(
+    "number",
+    [
+        2**53,
+        -(2**53),
+        12345678901234567890,  # what was meant
+        12345678901234567000,  # what Claude Code sends for it: refused just the same
+    ],
+)
+def test_a_whole_number_a_client_may_have_rounded_is_refused(number: int) -> None:
+    with pytest.raises(ValueError, match="may already have changed its last digits"):
+        arguments(path="t.xlsx", sheets=[{"name": "S", "rows": [[number]]}])
+
+
+def test_whole_numbers_every_client_keeps_exactly_are_written_digit_for_digit() -> None:
+    edge = 2**53 - 1
+    rows = [[edge, -edge, 10**15 - 1, True, 1.2345678901234567e19, "12345678901234567890"]]
+    sheets = [{"name": "S", "rows": rows, "header": False}]
+    _, data, _, _ = build(arguments(path="t.xlsx", sheets=sheets))
+    found = parts(data)
+    sheet = found["xl/worksheets/sheet1.xml"].decode()
+    strings = found["xl/sharedStrings.xml"].decode()
+    # Past 15 digits Excel would round a number, so these are text, exactly as sent.
+    assert ">9007199254740991</t>" in strings
+    assert ">-9007199254740991</t>" in strings
+    assert '<c r="C1"><v>999999999999999</v></c>' in sheet  # 15 digits: a number
+    assert '<c r="D1" t="b"><v>1</v></c>' in sheet  # true is not a whole number here
+    assert '<c r="E1"><v>1.2345678901234567e+19</v></c>' in sheet  # a decimal: approximate
+    assert ">12345678901234567890</t>" in strings  # text keeps every digit
 
 
 def test_the_schema_says_to_send_long_numbers_as_text() -> None:
@@ -324,6 +355,7 @@ def test_the_schema_says_to_send_long_numbers_as_text() -> None:
     # before the server sees it, so the schema the client reads has to say so.
     rows = CreateDocumentInput.model_json_schema()["$defs"]["SheetInput"]["properties"]["rows"]
     assert "more than 15 digits" in rows["description"]
+    assert "beyond 9007199254740991 is refused" in rows["description"]
     sheets = [{"name": "IDs", "rows": [["12345678901234567890"]]}]
     _, data, _, _ = build(arguments(path="t.xlsx", sheets=sheets))
     assert "12345678901234567890" in parts(data)["xl/sharedStrings.xml"].decode()
@@ -380,7 +412,7 @@ def test_the_header_is_bold_and_frozen_and_long_text_wraps() -> None:
     assert 'state="frozen"' not in second  # header: False
     assert ' s="1"' not in second
     widths = re.findall(r'<col min="(\d+)" max="\d+" width="(\d+)"', first)
-    assert widths == [("1", "8"), ("2", "19"), ("3", "10"), ("4", "60")]
+    assert widths == [("1", "8"), ("2", "18"), ("3", "10"), ("4", "60")]
     assert '<dimension ref="A1:D5"/>' in first
 
 
