@@ -23,6 +23,7 @@ from __future__ import annotations
 import difflib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -322,14 +323,24 @@ def package_digest(package: Path) -> str:
     return digest.hexdigest()
 
 
+RUNTIME_REQUIREMENTS = Path("requirements") / "runtime.txt"
+"""The runtime's dependencies, exported from ``uv.lock``: every version and hash fixed."""
+
+# Installed with pip itself, or the package being installed: never in the lock.
+_NOT_LOCKED = frozenset({"pip", "universal-ai-tools"})
+
+
 def install_commands(source: Path, directory: Path) -> list[list[str]]:
     """The commands that create or update the runtime from ``source``.
 
-    A new runtime gets a virtual environment made by the base Python, then the package and its
-    dependencies (``pip`` may download them). An existing one has the package's own files
-    replaced (``--force-reinstall --no-deps``), which works while a server or hook is running
-    from it: the package is pure Python, and the dependencies' compiled files are not touched
-    unless a new dependency is needed.
+    A new runtime gets a virtual environment made by the base Python. Then, new or not, the
+    dependencies are installed exactly as ``requirements/runtime.txt`` (exported from
+    ``uv.lock``) lists them: ``--require-hashes --no-deps``, so pip resolves nothing,
+    upgrades nothing, and installs only files whose hashes match. A version already
+    installed is left alone, so an update changes a dependency's files (which a running
+    server may be using) only when the lock changes it. Last, the package's own files are
+    replaced (``--force-reinstall --no-deps``), built by the locked hatchling without
+    downloading anything (``--no-build-isolation --no-index``).
     """
     python = str(runtime_python(directory))
     pip = [python, "-I", "-m", "pip", "--disable-pip-version-check", "--no-input", "install"]
@@ -337,11 +348,65 @@ def install_commands(source: Path, directory: Path) -> list[list[str]]:
     if not runtime_python(directory).exists():
         base = getattr(sys, "_base_executable", None) or sys.executable
         commands.append([base, "-I", "-m", "venv", str(directory)])
-        commands.append([*pip, str(source)])
-    else:
-        commands.append([*pip, "--upgrade", str(source)])
-        commands.append([*pip, "--force-reinstall", "--no-deps", str(source)])
+    commands.append(
+        [*pip, "--require-hashes", "--no-deps", "-r", str(source / RUNTIME_REQUIREMENTS)]
+    )
+    commands.append(
+        [*pip, "--force-reinstall", "--no-deps", "--no-build-isolation", "--no-index", str(source)]
+    )
     return commands
+
+
+def _normalized(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def locked_versions(requirements: Path) -> dict[str, tuple[str, bool]]:
+    """Each package in an exported requirements file: its version, and whether it has an
+    environment marker (installed only where the marker holds)."""
+    found: dict[str, tuple[str, bool]] = {}
+    for line in requirements.read_text(encoding="utf-8").splitlines():
+        match = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)\s*(;)?", line)
+        if match:
+            found[_normalized(match[1])] = (match[2], match[3] is not None)
+    return found
+
+
+def installed_versions(directory: Path) -> dict[str, str]:
+    """Every distribution installed in a runtime, by name, read from its metadata files."""
+    found: dict[str, str] = {}
+    for metadata in sorted(directory.glob("lib/python*/site-packages/*.dist-info/METADATA")):
+        fields = dict(
+            line.split(": ", 1)
+            for line in metadata.read_text(encoding="utf-8", errors="replace").splitlines()[:20]
+            if line.startswith(("Name: ", "Version: "))
+        )
+        if "Name" in fields and "Version" in fields:
+            found[_normalized(fields["Name"])] = fields["Version"].strip()
+    return found
+
+
+def dependency_differences(directory: Path, requirements: Path) -> tuple[list[str], list[str]]:
+    """How a runtime's dependencies differ from the lock: packages missing or at another
+    version, and packages the lock does not list (left from an earlier install).
+
+    A locked package with an environment marker may be absent: its marker does not hold
+    here (pip installed it if it did, or failed). Every package present must be at its
+    locked version.
+    """
+    locked = locked_versions(requirements)
+    installed = installed_versions(directory)
+    wrong = []
+    for name, (version, conditional) in sorted(locked.items()):
+        got = installed.get(name)
+        if got is None and not conditional:
+            wrong.append(f"{name} missing (locked {version})")
+        elif got is not None and got != version:
+            wrong.append(f"{name} {got} (locked {version})")
+    extra = sorted(
+        f"{n} {v}" for n, v in installed.items() if n not in locked and n not in _NOT_LOCKED
+    )
+    return wrong, extra
 
 
 def run_command(command: list[str], *, timeout: float = 900) -> tuple[int, str]:

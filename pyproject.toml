@@ -40,6 +40,11 @@ dev = [
     "mypy>=2.4,<3",
 ]
 
+[dependency-groups]
+# The build backend, locked like everything else: `install` and CI build the package with
+# this exact hatchling (`--no-build-isolation`) instead of downloading the newest one.
+build = ["hatchling>=1.27"]
+
 [project.scripts]
 # With no arguments it serves MCP over stdio, as before; `setup`, `doctor`, `config` manage it.
 universal-ai-tools = "universal_ai_tools.cli:main"

@@ -504,6 +504,10 @@ def _install(options: argparse.Namespace) -> int:
     if source is None or not (source / "pyproject.toml").is_file():
         print("error: pass --source <project directory with pyproject.toml>", file=sys.stderr)
         return 2
+    requirements = source / clients.RUNTIME_REQUIREMENTS
+    if not requirements.is_file():
+        print(f"error: {requirements} is missing; it pins every dependency", file=sys.stderr)
+        return 2
     directory = clients.runtime_directory()
     commands = clients.install_commands(source, directory)
     print(f"{APP_NAME} {__version__} install")
@@ -513,7 +517,10 @@ def _install(options: argparse.Namespace) -> int:
         "  The clients and the guard will run this copy, which the guard protects; changes in "
         "the project take effect only when you run install again."
     )
-    print("  will run (pip may download the package's dependencies and build tools):")
+    print(
+        f"  will run (pip downloads only the exact versions and hashes in {requirements.name}, "
+        "and nothing else):"
+    )
     for command in commands:
         print(f"    {_shell_quote(command)}")
     if not _confirm("Install?", options):
@@ -531,10 +538,24 @@ def _install(options: argparse.Namespace) -> int:
         print("  FAILED: the package is not in the runtime after installing")
         return 1
     same = checkout.is_dir() and clients.package_digest(package) == clients.package_digest(checkout)
+    wrong, extra = clients.dependency_differences(directory, requirements)
     print(f"  installed: {package}")
     print(f"  identical to {checkout}: {'yes' if same else 'NO'}")
-    print(f"  next: {APP_NAME} setup --clients code   (points Claude Code and the guard at it)")
-    return 0 if same else 1
+    print(
+        "  dependencies: "
+        + (
+            "all at their locked versions"
+            if not wrong
+            else "DIFFER from the lock: " + "; ".join(wrong)
+        )
+    )
+    if extra:
+        print(f"  not in the lock, left from an earlier install (unused): {', '.join(extra)}")
+    print(
+        f"  next: reconnect the server in each client (in Claude Code: /mcp), then run "
+        f"{APP_NAME} doctor. A first install also needs registering: see the README"
+    )
+    return 0 if same and not wrong else 1
 
 
 def _guard_remove(options: argparse.Namespace) -> int:
@@ -1084,6 +1105,16 @@ def _doctor(options: argparse.Namespace) -> int:
                     f"{package} differs from {checkout}; run '{APP_NAME} install' to use the "
                     "current code"
                 )
+            requirements = source / clients.RUNTIME_REQUIREMENTS if source else None
+            if requirements is not None and requirements.is_file():
+                wrong, _ = clients.dependency_differences(directory, requirements)
+                if wrong:
+                    raise _Warn(
+                        "dependencies differ from the lock ("
+                        + "; ".join(wrong[:5])
+                        + f"); run '{APP_NAME} install'"
+                    )
+                return f"{directory} (same code as {checkout}; dependencies as locked)"
             return f"{directory} (same code as {checkout})"
         return str(directory)
 
